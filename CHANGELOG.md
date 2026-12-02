@@ -1,5 +1,17 @@
 # Navigation Changelog
 
+## 0.11.1
+
+* `Versions`:
+  * `KSLog`: `2.1.0` -> `2.2.0`
+  * `Kotlin`: `2.4.21` -> `2.5.0`
+  * `Serialization`: `1.11.0` -> `1.13.0`
+  * `Dokka`: `2.2.0` -> `2.3.0`
+  * `Versions Plugin`: `0.65.0` -> `0.67.0`
+  * `Android Gradle Plugin`: `9.1.1` -> `9.4.1`
+  * `Compose`: `1.12.1` -> `1.12.2`
+  * `MicroUtils`: `0.32.0` -> `0.33.1`
+
 ## 0.11.0
 
 * `Core`:
