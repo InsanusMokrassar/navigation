@@ -1,5 +1,7 @@
 # Navigation Changelog
 
+## 0.11.1
+
 ## 0.11.0
 
 * `Core`:
