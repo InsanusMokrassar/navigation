@@ -6,7 +6,7 @@ kotlin-serialization = "1.13.0"
 dokka = "2.3.0"
 
 microutils = "0.33.1"
-kslog = "2.2.0"
+kslog = "3.0.0"
 uuid = "0.8.4"
 
 koin = "4.2.2"
