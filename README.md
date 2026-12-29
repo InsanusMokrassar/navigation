@@ -24,6 +24,12 @@ There are several types of artifacts:
     * [ComposeView](./mvvm/src/commonMain/kotlin/compose/ComposeView.kt)
     * Platforms-specific realizations of `View`s
 
+## Compose hosts
+
+Use `dev.inmo.navigation.compose.DrawNavigation(rootChain, nodesFactory)` to draw an existing
+`NavigationChain`. The caller owns starting the chain, restoring and saving its hierarchy, and
+disposing it. The composition can be replaced while the chain's worker stays active.
+
 ## Android Fragment hosts
 
 When using the core or MVVM `AppCompatActivity.initNavigation` extension on a plain Activity, call

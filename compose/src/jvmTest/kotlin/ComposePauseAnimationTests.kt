@@ -7,7 +7,10 @@ import androidx.compose.runtime.Composition
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationNode
@@ -20,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -27,6 +32,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -73,9 +79,11 @@ class ComposePauseAnimationTests {
         override fun onClear() = Unit
     }
 
+    /** Drives a navigation composition with virtual time and an optional separate worker scope. */
     private class NavigationComposition(
         private val testScope: TestScope,
         animateFirstNode: Boolean,
+        ownerScope: CoroutineScope? = null,
     ) {
         private val frameClock = BroadcastFrameClock()
         private val scope = CoroutineScope(
@@ -84,20 +92,40 @@ class ComposePauseAnimationTests {
         )
         private val recomposer = Recomposer(scope.coroutineContext)
         private val composition = Composition(NoOpApplier(), recomposer)
-        val chain = NavigationChain<String>(null, NavigationNodeFactory { chain, config ->
+        private val rendererKey = mutableStateOf(0)
+        private var committedRendererKey = -1
+        private val factory = NavigationNodeFactory<String> { chain, config ->
             if (config == "empty") {
-                NavigationNode.Empty(chain, config)
+                NavigationNode.Empty(
+                    chain = chain,
+                    config = config,
+                )
             } else {
-                TestNode(config, chain, animateFirstNode && config == "first")
+                TestNode(
+                    config = config,
+                    chain = chain,
+                    animatePause = animateFirstNode && config == "first",
+                )
             }
-        })
+        }
+        val chain = NavigationChain(
+            parentNode = null,
+            nodeFactory = factory,
+        )
 
         init {
             scope.launch { recomposer.runRecomposeAndApplyChanges() }
-            chain.start(scope)
+            chain.start(ownerScope ?: scope)
             composition.setContent {
-                doWithChainInLocalProvider(chain) {
-                    DrawStackNodes<String>()
+                val currentKey = rendererKey.value
+                key(currentKey) {
+                    DrawNavigation(
+                        rootChain = chain,
+                        nodesFactory = factory,
+                    )
+                    SideEffect {
+                        committedRendererKey = currentKey
+                    }
                 }
             }
         }
@@ -118,9 +146,19 @@ class ComposePauseAnimationTests {
             fail("$message; stack=${chain.stackFlow.value.map { it.config to it.state }}")
         }
 
+        /** Remounts the keyed renderer and waits for that replacement to commit. */
+        fun replaceRenderer() {
+            val nextKey = rendererKey.value + 1
+            rendererKey.value = nextKey
+            awaitFrames("The replacement renderer must commit") {
+                committedRendererKey == nextKey
+            }
+        }
+
         fun close() {
             composition.dispose()
             recomposer.cancel()
+            chain.dispose()
             scope.cancel()
             testScope.runCurrent()
         }
@@ -135,6 +173,57 @@ class ComposePauseAnimationTests {
             navigation.block()
         } finally {
             navigation.close()
+        }
+    }
+
+    /** A keyed renderer replacement preserves a push already reserved by the owner's worker. */
+    @Test
+    fun replacingRendererDrawsReservedPushOnce() = runTest {
+        val ownerScheduler = TestCoroutineScheduler()
+        val ownerScope = CoroutineScope(
+            context = SupervisorJob() + StandardTestDispatcher(scheduler = ownerScheduler),
+        )
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+            ownerScope = ownerScope,
+        )
+
+        try {
+            ownerScheduler.runCurrent()
+            // The idle receiver reserves this push. Its scheduler stays paused through replacement.
+            val queued = navigation.push("queued")
+            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+
+            navigation.replaceRenderer()
+            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+
+            ownerScheduler.runCurrent()
+            navigation.awaitFrames("The reserved node must resume and draw") {
+                queued.state == NavigationNodeState.RESUMED && queued.composed
+            }
+            assertSame(
+                expected = queued,
+                actual = navigation.chain.stackFlow.value.single(),
+            )
+            assertEquals(
+                expected = 1,
+                actual = queued.compositionCount,
+            )
+
+            assertSame(
+                expected = queued,
+                actual = navigation.chain.pop(),
+            )
+            ownerScheduler.runCurrent()
+            navigation.awaitFrames("Popping the node must destroy it and dispose its composition") {
+                queued.state == NavigationNodeState.NEW && !queued.composed
+            }
+            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+        } finally {
+            navigation.close()
+            ownerScope.cancel()
+            ownerScheduler.runCurrent()
         }
     }
 

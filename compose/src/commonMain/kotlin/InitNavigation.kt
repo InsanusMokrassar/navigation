@@ -16,6 +16,31 @@ import dev.inmo.navigation.core.repo.restoreHierarchy
 import kotlinx.coroutines.CoroutineScope
 
 /**
+ * Draws the current stack of an existing navigation chain.
+ *
+ * The caller owns the chain, including starting its worker, restoring and saving its hierarchy,
+ * and disposing it.
+ *
+ * @param rootChain Chain whose stack to draw.
+ * @param nodesFactory Factory made available to navigation content in this composition.
+ */
+@Composable
+fun <Base> DrawNavigation(
+    rootChain: NavigationChain<Base>,
+    nodesFactory: NavigationNodeFactory<Base>,
+) {
+    doWithComposeInjectedChainsAndNodesInLocalProvider(
+        composeInjectedChainsAndNodes = InternalLocalComposeInjectedChainsAndNodesProvider.current,
+    ) {
+        doWithNodesFactoryInLocalProvider(factory = nodesFactory) {
+            doWithChainInLocalProvider(chain = rootChain) {
+                DrawStackNodes<Base>()
+            }
+        }
+    }
+}
+
+/**
  * Creates root of navigation in current place
  *
  * @param defaultStartChain Config of default tree for navigation in case [configsRepo] contains no any information
