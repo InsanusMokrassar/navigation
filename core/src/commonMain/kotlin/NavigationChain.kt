@@ -17,6 +17,7 @@ class NavigationChain<Base>(
     val id: NavigationChainId? = null
 ) {
     internal val lifetime: Job = SupervisorJob(parentNode?.lifetime)
+    internal val initialization = NavigationInitializationSlot<Base>()
     private val log by lazy {
         TagLogger(toString())
     }
@@ -66,7 +67,10 @@ class NavigationChain<Base>(
     private var isDestroyingSubtree = false
 
     init {
-        lifetime.invokeOnCompletion { nodesChangesChannel.cancel() }
+        lifetime.invokeOnCompletion {
+            initialization.cancel()
+            nodesChangesChannel.cancel()
+        }
     }
 
     /**
@@ -78,6 +82,7 @@ class NavigationChain<Base>(
      */
     fun dispose() {
         lifetime.cancel()
+        initialization.cancel()
     }
 
     private suspend fun destroySubtree() {
@@ -94,20 +99,26 @@ class NavigationChain<Base>(
         }
     }
 
-    fun push(config: Base): NavigationNode<out Base, Base>? {
+    /** Creates a node before publishing its push to the chain worker. */
+    internal fun createNodeForPush(config: Base): NavigationNode<out Base, Base>? {
         if (!lifetime.isActive) return null
-        val newNode = nodeFactory.createNode(this, config) ?: let {
+        return nodeFactory.createNode(this, config) ?: let {
             log.d { "Unable to create node for $config" }
-            return null
+            null
         }
+    }
+
+    /** Publishes a node that has already been created for this chain. */
+    internal fun enqueuePush(newNode: NavigationNode<out Base, Base>) {
         nodesChangesChannel.trySend {
-            log.d { "Adding node $newNode with config $config" }
+            log.d { "Adding node $newNode with config ${newNode.config}" }
             nodesIds[newNode.id] = newNode
             _stackFlow.value += newNode
             log.d { "$newNode now in stack: $stack" }
         }
-        return newNode
     }
+
+    fun push(config: Base): NavigationNode<out Base, Base>? = createNodeForPush(config)?.also(::enqueuePush)
 
     fun pop(): NavigationNode<out Base, Base>? {
         return stack.lastOrNull() ?.apply {

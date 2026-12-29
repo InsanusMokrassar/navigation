@@ -11,11 +11,15 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshots.Snapshot
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.NavigationNodeFactory
 import dev.inmo.navigation.core.NavigationNodeState
+import dev.inmo.navigation.core.repo.ConfigHolder
+import dev.inmo.navigation.core.repo.NavigationConfigsRepo
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -29,9 +33,11 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -79,11 +85,12 @@ class ComposePauseAnimationTests {
         override fun onClear() = Unit
     }
 
-    /** Drives a navigation composition with virtual time and an optional separate worker scope. */
+    /** Drives a navigation composition with virtual time. */
     private class NavigationComposition(
         private val testScope: TestScope,
         animateFirstNode: Boolean,
-        ownerScope: CoroutineScope? = null,
+        private val runOwner: () -> Unit = {},
+        private val content: (@Composable (NavigationChain<String>, NavigationNodeFactory<String>) -> Unit)? = null,
     ) {
         private val frameClock = BroadcastFrameClock()
         private val scope = CoroutineScope(
@@ -92,8 +99,6 @@ class ComposePauseAnimationTests {
         )
         private val recomposer = Recomposer(scope.coroutineContext)
         private val composition = Composition(NoOpApplier(), recomposer)
-        private val rendererKey = mutableStateOf(0)
-        private var committedRendererKey = -1
         private val factory = NavigationNodeFactory<String> { chain, config ->
             if (config == "empty") {
                 NavigationNode.Empty(
@@ -115,17 +120,15 @@ class ComposePauseAnimationTests {
 
         init {
             scope.launch { recomposer.runRecomposeAndApplyChanges() }
-            chain.start(ownerScope ?: scope)
+            if (content == null) chain.start(scope)
+
             composition.setContent {
-                val currentKey = rendererKey.value
-                key(currentKey) {
-                    DrawNavigation(
-                        rootChain = chain,
-                        nodesFactory = factory,
-                    )
-                    SideEffect {
-                        committedRendererKey = currentKey
+                if (content == null) {
+                    doWithChainInLocalProvider(chain) {
+                        DrawStackNodes<String>()
                     }
+                } else {
+                    content.invoke(chain, factory)
                 }
             }
         }
@@ -136,6 +139,7 @@ class ComposePauseAnimationTests {
             // Drive a real composition with virtual time; failures cannot hang the test runner.
             repeat(125) {
                 testScope.runCurrent()
+                runOwner()
                 Snapshot.sendApplyNotifications()
                 testScope.runCurrent()
                 frameClock.sendFrame(testScope.testScheduler.currentTime * 1_000_000)
@@ -144,15 +148,6 @@ class ComposePauseAnimationTests {
                 testScope.advanceTimeBy(16)
             }
             fail("$message; stack=${chain.stackFlow.value.map { it.config to it.state }}")
-        }
-
-        /** Remounts the keyed renderer and waits for that replacement to commit. */
-        fun replaceRenderer() {
-            val nextKey = rendererKey.value + 1
-            rendererKey.value = nextKey
-            awaitFrames("The replacement renderer must commit") {
-                committedRendererKey == nextKey
-            }
         }
 
         fun close() {
@@ -176,54 +171,257 @@ class ComposePauseAnimationTests {
         }
     }
 
-    /** A keyed renderer replacement preserves a push already reserved by the owner's worker. */
+    private class RecordingConfigsRepo(initial: ConfigHolder<String>? = null) : NavigationConfigsRepo<String> {
+        var snapshot = initial
+            private set
+        var reads = 0
+            private set
+        var writes = 0
+            private set
+
+        override fun get(): ConfigHolder<String>? {
+            reads++
+            return snapshot
+        }
+
+        override fun save(holder: ConfigHolder<String>) {
+            writes++
+            snapshot = holder
+        }
+    }
+
+    /** Parks the idle receiver's dispatch while allowing new work on the same owner dispatcher. */
+    private class ReceiverGate : CoroutineDispatcher() {
+        val scheduler = TestCoroutineScheduler()
+        private val ready = StandardTestDispatcher(scheduler)
+        private val heldScheduler = TestCoroutineScheduler()
+        private val held = StandardTestDispatcher(heldScheduler)
+        var holdNext = false
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            val dispatcher = if (holdNext) {
+                holdNext = false
+                held
+            } else {
+                ready
+            }
+            dispatcher.dispatch(context, block)
+        }
+
+        fun release() {
+            heldScheduler.runCurrent()
+            scheduler.runCurrent()
+        }
+    }
+
+    /** The same restored chain, receiver and saver survive redraw and remount within one owner. */
     @Test
-    fun replacingRendererDrawsReservedPushOnce() = runTest {
-        val ownerScheduler = TestCoroutineScheduler()
-        val ownerScope = CoroutineScope(
-            context = SupervisorJob() + StandardTestDispatcher(scheduler = ownerScheduler),
+    fun initNavigationKeepsTheReservedPushAndSaverAcrossMounts() = runTest {
+        val owner = SupervisorJob()
+        val successor = SupervisorJob()
+        val gate = ReceiverGate()
+        val ownerScope = CoroutineScope(owner + gate)
+        val selectedScope = mutableStateOf(ownerScope)
+        val repo = RecordingConfigsRepo(
+            ConfigHolder.Chain(ConfigHolder.Node("restored", null, emptyList())),
         )
+        val renderVersion = mutableStateOf(0)
+        val mountVersion = mutableStateOf(0)
+        var committedRender = -1
+        var committedMount = -1
         val navigation = NavigationComposition(
             testScope = this,
             animateFirstNode = false,
-            ownerScope = ownerScope,
-        )
+            runOwner = gate.scheduler::runCurrent,
+        ) { chain, factory ->
+            val mount = mountVersion.value
+            val render = renderVersion.value
+            key(mount) {
+                val renderFactory = remember(render) {
+                    NavigationNodeFactory<String> { nodeChain, config -> factory.createNode(nodeChain, config) }
+                }
+                initNavigation(
+                    defaultStartChain = ConfigHolder.Chain(null),
+                    configsRepo = repo,
+                    nodesFactory = renderFactory,
+                    scope = selectedScope.value,
+                    rootChain = chain,
+                )
+                SideEffect {
+                    committedRender = render
+                    committedMount = mount
+                }
+            }
+        }
 
         try {
-            ownerScheduler.runCurrent()
-            // The idle receiver reserves this push. Its scheduler stays paused through replacement.
+            navigation.awaitFrames("The restored node must be drawn") {
+                (navigation.chain.stackFlow.value.singleOrNull() as? TestNode)?.composed == true
+            }
+            val restored = navigation.chain.stackFlow.value.single() as TestNode
+            assertEquals("restored", restored.config)
+            gate.scheduler.runCurrent()
+            val ownerRuntime = owner.children.single()
+
+            gate.holdNext = true
             val queued = navigation.push("queued")
-            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+            assertFalse(gate.holdNext, "The idle receiver must reserve the push")
 
-            navigation.replaceRenderer()
-            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+            renderVersion.value++
+            navigation.awaitFrames("The changed render must commit") { committedRender == 1 }
+            mountVersion.value++
+            navigation.awaitFrames("The replacement renderer must commit") { committedMount == 1 }
+            assertSame(restored, navigation.chain.stackFlow.value.single())
+            assertSame(ownerRuntime, owner.children.single())
+            assertEquals(1, repo.reads)
 
-            ownerScheduler.runCurrent()
+            gate.release()
+
             navigation.awaitFrames("The reserved node must resume and draw") {
-                queued.state == NavigationNodeState.RESUMED && queued.composed
+                queued.state == NavigationNodeState.RESUMED && queued.composed &&
+                    (repo.snapshot as? ConfigHolder.Chain<String>)?.firstNodeConfig?.subnode?.config == "queued"
             }
-            assertSame(
-                expected = queued,
-                actual = navigation.chain.stackFlow.value.single(),
-            )
-            assertEquals(
-                expected = 1,
-                actual = queued.compositionCount,
-            )
+            assertEquals(listOf(restored, queued), navigation.chain.stackFlow.value)
+            assertEquals(1, queued.compositionCount)
 
-            assertSame(
-                expected = queued,
-                actual = navigation.chain.pop(),
-            )
-            ownerScheduler.runCurrent()
-            navigation.awaitFrames("Popping the node must destroy it and dispose its composition") {
-                queued.state == NavigationNodeState.NEW && !queued.composed
+            val writesBeforeChange = repo.writes
+            restored.config = "changed"
+            navigation.awaitFrames("The initialized saver must record the new config") {
+                (repo.snapshot as? ConfigHolder.Chain<String>)?.firstNodeConfig?.config == "changed"
             }
-            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+            gate.scheduler.runCurrent()
+            assertEquals(writesBeforeChange + 1, repo.writes)
+
+            assertSame(queued, navigation.chain.pop())
+            navigation.awaitFrames("The reserved node must also be removable") {
+                navigation.chain.stackFlow.value == listOf(restored) && !queued.composed
+            }
+            gate.scheduler.runCurrent()
+            val writesBeforeCancellation = repo.writes
+            owner.cancel()
+            gate.scheduler.runCurrent()
+            restored.config = "after cancellation"
+            gate.scheduler.runCurrent()
+            assertEquals(writesBeforeCancellation, repo.writes)
+
+            selectedScope.value = CoroutineScope(successor + gate)
+            val next = navigation.push("next owner")
+            navigation.awaitFrames("The new owner must resume the initialized chain") {
+                next.state == NavigationNodeState.RESUMED && next.composed
+            }
+            assertEquals(listOf(restored, next), navigation.chain.stackFlow.value)
         } finally {
             navigation.close()
             ownerScope.cancel()
+            successor.cancel()
+            gate.release()
+        }
+    }
+
+    /** A supplied default root node and its initial child survive a keyed remount. */
+    @Test
+    fun initNavigationKeepsTheDefaultNodeHierarchyAcrossMounts() = runTest {
+        val owner = SupervisorJob()
+        val ownerDispatcher = StandardTestDispatcher()
+        val ownerScheduler = ownerDispatcher.scheduler
+        val ownerScope = CoroutineScope(owner + ownerDispatcher)
+        val repo = RecordingConfigsRepo()
+        val mountVersion = mutableStateOf(0)
+        var committedMount = -1
+        var defaultNode: NavigationNode<out String, String>? = null
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+            runOwner = ownerScheduler::runCurrent,
+        ) { chain, factory ->
+            val mount = mountVersion.value
+            key(mount) {
+                initNavigation(
+                    rootNodeConfig = "root",
+                    configsRepo = repo,
+                    nodesFactory = factory,
+                    scope = ownerScope,
+                    rootChain = chain,
+                ) {
+                    SideEffect { defaultNode = this }
+                    InjectNavigationChain<String> {
+                        InjectNavigationNode("child")
+                    }
+                }
+                SideEffect { committedMount = mount }
+            }
+        }
+
+        try {
+            navigation.awaitFrames("The default init block must create the child hierarchy") {
+                defaultNode?.subchains?.singleOrNull()?.stackFlow?.value?.singleOrNull()?.config == "child"
+            }
+            val root = navigation.chain.stackFlow.value.single() as TestNode
+            assertSame(root, defaultNode)
+            assertEquals(1, root.compositionCount, "The fallback root must draw once on the first mount")
+            val child = root.subchains.single()
+            val childNode = child.stackFlow.value.single()
+
+            mountVersion.value++
+            navigation.awaitFrames("The replacement must draw the same default hierarchy") {
+                committedMount == 1 && root.composed && (childNode as TestNode).composed
+            }
+            assertSame(root, navigation.chain.stackFlow.value.single())
+            assertSame(child, root.subchains.single())
+            assertSame(childNode, child.stackFlow.value.single())
+            assertEquals(2, root.compositionCount)
+            assertEquals(1, repo.reads)
+
+            navigation.chain.dispose()
             ownerScheduler.runCurrent()
+            runCurrent()
+            assertTrue(owner.isActive)
+            assertNull(navigation.chain.push("after disposal"))
+            val writesBeforeChange = repo.writes
+            root.config = "after disposal"
+            ownerScheduler.runCurrent()
+            assertEquals(writesBeforeChange, repo.writes)
+        } finally {
+            navigation.close()
+            owner.cancel()
+            ownerScheduler.runCurrent()
+        }
+    }
+
+    @Test
+    fun initNavigationDisposesDefaultContentWhenItsNodeIsPopped() = runTest {
+        var initialContentMounted = false
+        val repo = RecordingConfigsRepo()
+        val navigation = NavigationComposition(this, animateFirstNode = true) { chain, factory ->
+            initNavigation(
+                rootNodeConfig = "first",
+                configsRepo = repo,
+                nodesFactory = factory,
+                scope = backgroundScope,
+                rootChain = chain,
+            ) {
+                DisposableEffect(Unit) {
+                    initialContentMounted = true
+                    onDispose { initialContentMounted = false }
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames("The fallback must mount its initial content") {
+                initialContentMounted && (navigation.chain.stackFlow.value.singleOrNull() as? TestNode)?.composed == true
+            }
+            val fallback = navigation.chain.stackFlow.value.single() as TestNode
+            assertSame(fallback, navigation.chain.pop())
+
+            navigation.awaitFrames("Popping the fallback must finish its animation and dispose the initial content") {
+                fallback.state == NavigationNodeState.NEW && !initialContentMounted
+            }
+            assertTrue(fallback.animationCompleted)
+            assertFalse(fallback.composed)
+            assertTrue(navigation.chain.stackFlow.value.isEmpty())
+        } finally {
+            navigation.close()
         }
     }
 

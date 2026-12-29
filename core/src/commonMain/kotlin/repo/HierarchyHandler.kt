@@ -2,16 +2,22 @@ package dev.inmo.navigation.core.repo
 
 import dev.inmo.navigation.core.*
 
-fun <Base> ConfigHolder.Chain<Base>.restoreHierarchy(
+private fun <Base> ConfigHolder.Chain<Base>.restoreHierarchy(
     node: NavigationNode<out Base, Base>,
-    dropRedundantChainsOnRestores: Boolean = false
+    dropRedundantChainsOnRestores: Boolean,
+    push: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>?,
 ): NavigationChain<Base> {
     val subchain = node.createEmptySubChain(id)
 
-    firstNodeConfig ?.restoreHierarchy(subchain, dropRedundantChainsOnRestores)
+    firstNodeConfig?.restoreHierarchy(subchain, dropRedundantChainsOnRestores, push)
 
     return subchain
 }
+
+fun <Base> ConfigHolder.Chain<Base>.restoreHierarchy(
+    node: NavigationNode<out Base, Base>,
+    dropRedundantChainsOnRestores: Boolean = false
+): NavigationChain<Base> = restoreHierarchy(node, dropRedundantChainsOnRestores, NavigationChain<Base>::push)
 
 fun <Base> ConfigHolder.Chain<Base>.restoreHierarchy(
     factory: NavigationNodeFactory<Base>,
@@ -23,14 +29,15 @@ fun <Base> ConfigHolder.Chain<Base>.restoreHierarchy(
     return chainToRestore
 }
 
-fun <Base> ConfigHolder.Node<Base>.restoreHierarchy(
+private fun <Base> ConfigHolder.Node<Base>.restoreHierarchy(
     chain: NavigationChain<Base>,
-    dropRedundantChainsOnRestores: Boolean = false
+    dropRedundantChainsOnRestores: Boolean,
+    push: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>?,
 ): NavigationNode<out Base, Base>? {
-    val node = chain.push(config) ?: return null
+    val node = push(chain, config) ?: return null
 
     val createdSubchains = subchains.map {
-        it.restoreHierarchy(node, dropRedundantChainsOnRestores)
+        it.restoreHierarchy(node, dropRedundantChainsOnRestores, push)
     }
 
     if (dropRedundantChainsOnRestores) {
@@ -43,9 +50,27 @@ fun <Base> ConfigHolder.Node<Base>.restoreHierarchy(
         }
     }
 
-    subnode ?.restoreHierarchy(chain, dropRedundantChainsOnRestores)
+    subnode?.restoreHierarchy(chain, dropRedundantChainsOnRestores, push)
 
     return node
+}
+
+fun <Base> ConfigHolder.Node<Base>.restoreHierarchy(
+    chain: NavigationChain<Base>,
+    dropRedundantChainsOnRestores: Boolean = false
+): NavigationNode<out Base, Base>? = restoreHierarchy(chain, dropRedundantChainsOnRestores, NavigationChain<Base>::push)
+
+/** Creates the saved hierarchy before publishing any pushes, so a failed factory can be retried. */
+internal fun <Base> ConfigHolder<Base>.prepareHierarchy(
+    rootChain: NavigationChain<Base>,
+    dropRedundantChainsOnRestore: Boolean,
+    push: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>?,
+): Boolean = when (this) {
+    is ConfigHolder.Chain -> {
+        firstNodeConfig?.restoreHierarchy(rootChain, dropRedundantChainsOnRestore, push)
+        true
+    }
+    is ConfigHolder.Node -> restoreHierarchy(rootChain, dropRedundantChainsOnRestore, push) != null
 }
 
 fun <Base> NavigationChain<Base>.restoreHierarchy(

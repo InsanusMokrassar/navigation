@@ -1,23 +1,19 @@
 package dev.inmo.navigation.core
 
-import dev.inmo.kslog.common.TagLogger
-import dev.inmo.kslog.common.d
-import dev.inmo.micro_utils.coroutines.LinkedSupervisorScope
 import dev.inmo.navigation.core.configs.NavigationNodeDefaultConfig
 import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
-import dev.inmo.navigation.core.repo.enableSavingHierarchy
-import dev.inmo.navigation.core.repo.restoreHierarchy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
 
+/** Initializes the supplied root. The returned job owns both its worker and its saver. */
 @OptIn(InternalSerializationApi::class)
+@Suppress("UNUSED_PARAMETER")
 inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(
     startChain: ConfigHolder.Chain<Base>,
     configsRepo: NavigationConfigsRepo<Base> = StorageNavigationConfigsRepo(
@@ -28,44 +24,12 @@ inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(
     rootChain: NavigationChain<Base>,
     dropRedundantChainsOnRestore: Boolean = false,
     nodesFactory: NavigationNodeFactory<Base>
-): Job {
-    val logger = TagLogger("NavigationJob")
-    val subscope = scope.LinkedSupervisorScope()
-
-    return subscope.launch {
-        logger.d { "Start enable saving of hierarchy" }
-        configsRepo.enableSavingHierarchy(
-            rootChain,
-            this,
-        )
-        val resultNodesFactory = NavigationNodeFactory<Base> { navigationChain, config ->
-            nodesFactory.createNode(navigationChain, config) ?.also {
-                it.chain.enableSavingHierarchy(
-                    configsRepo,
-                    subscope
-                )
-            }
-        }
-        logger.d { "Hierarchy saving enabled" }
-
-        val existsChain = configsRepo.get()
-
-        logger.d {
-            if (existsChain == null) {
-                "Can't find exists chain. Using default one: $startChain"
-            } else {
-                "Took exists stored chain $existsChain"
-            }
-        }
-
-        restoreHierarchy<Base>(
-            existsChain ?: startChain,
-            factory = resultNodesFactory,
-            rootChain = rootChain,
-            dropRedundantChainsOnRestore = dropRedundantChainsOnRestore
-        ) ?.start(subscope)
-    }
-}
+): Job = rootChain.launchNavigation(
+    configsRepo = configsRepo,
+    scope = scope,
+    startChain = startChain,
+    dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
+)
 
 @OptIn(InternalSerializationApi::class)
 inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(

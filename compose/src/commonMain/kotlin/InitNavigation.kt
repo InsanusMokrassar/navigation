@@ -1,137 +1,152 @@
 package dev.inmo.navigation.compose
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import dev.inmo.kslog.common.TagLogger
-import dev.inmo.kslog.common.d
-import dev.inmo.micro_utils.coroutines.LinkedSupervisorScope
+import androidx.compose.runtime.setValue
 import dev.inmo.navigation.core.NavigationChain
+import dev.inmo.navigation.core.NavigationInitialization
 import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.NavigationNodeFactory
+import dev.inmo.navigation.core.initializeNavigation
 import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
-import dev.inmo.navigation.core.repo.enableSavingHierarchy
-import dev.inmo.navigation.core.repo.restoreHierarchy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 
-/**
- * Draws the current stack of an existing navigation chain.
- *
- * The caller owns the chain, including starting its worker, restoring and saving its hierarchy,
- * and disposing it.
- *
- * @param rootChain Chain whose stack to draw.
- * @param nodesFactory Factory made available to navigation content in this composition.
- */
+/** Keeps the composition-created root stable and disposes it when its host leaves. */
 @Composable
-fun <Base> DrawNavigation(
-    rootChain: NavigationChain<Base>,
-    nodesFactory: NavigationNodeFactory<Base>,
+internal fun <Base> rememberNavigationRoot(nodesFactory: NavigationNodeFactory<Base>): NavigationChain<Base> {
+    val rootChain = remember {
+        NavigationChain(
+            parentNode = null,
+            nodeFactory = nodesFactory,
+        )
+    }
+    DisposableEffect(rootChain) {
+        onDispose(rootChain::dispose)
+    }
+    return rootChain
+}
+
+/** Signals that the initial fallback content was successfully applied by its first host. */
+private class DefaultNavigationMount<Base>(
+    val node: NavigationNode<out Base, Base>,
+    private val commit: () -> Unit,
 ) {
-    doWithComposeInjectedChainsAndNodesInLocalProvider(
-        composeInjectedChainsAndNodes = InternalLocalComposeInjectedChainsAndNodesProvider.current,
-    ) {
-        doWithNodesFactoryInLocalProvider(factory = nodesFactory) {
-            doWithChainInLocalProvider(chain = rootChain) {
-                DrawStackNodes<Base>()
-            }
-        }
+    val applied = CompletableDeferred<Unit>()
+
+    fun onApplied() {
+        commit()
+        applied.complete(Unit)
     }
 }
 
-/**
- * Creates root of navigation in current place
- *
- * @param defaultStartChain Config of default tree for navigation in case [configsRepo] contains no any information
- * about last used navigation
- * @param configsRepo Contains information about last saved navigation tree
- * @param nodesFactory Provides opportunity to create [dev.inmo.navigation.core.NavigationNode] from their configs
- * @param scope Will be used to create [LinkedSupervisorScope] which will be the root [CoroutineScope] for all navigation
- * operations
- * @param dropRedundantChainsOnRestore Drops chains with empty content
- * @param rootChain Default root chain where navigation will be rooted
- */
+/** A renderer whose claim to the initial node has resolved. */
+private class NavigationRenderState<Base>(val fallback: DefaultNavigationMount<Base>?)
+
+/** Resolves the fallback slot before allowing any node in this stack to draw. */
 @Composable
-private fun <Base> initNavigation(
+private fun <Base> DrawNavigationWithInitialContent(
+    initialization: NavigationInitialization<Base>,
+    defaultInitBlock: @Composable NavigationNode<out Base, Base>.() -> Unit,
+) {
+    var renderState by remember(initialization) { mutableStateOf<NavigationRenderState<Base>?>(null) }
+    LaunchedEffect(initialization) {
+        initialization.presentPendingDefaultNode { node, commit ->
+            val initialMount = DefaultNavigationMount(
+                node = node,
+                commit = commit,
+            )
+            renderState = NavigationRenderState(fallback = initialMount)
+            initialMount.applied.await()
+        }
+        if (renderState == null) {
+            renderState = NavigationRenderState(fallback = null)
+        }
+    }
+    val state = renderState ?: return
+    state.fallback?.let { initialMount ->
+        val node = initialMount.node
+        LaunchedEffect(initialMount) {
+            // A pending push and an outgoing node can both be absent from the stack while live.
+            node.lifetime.join()
+            initialMount.onApplied()
+            renderState = NavigationRenderState(fallback = null)
+        }
+        if (node.lifetime.isActive) {
+            doWithNodeInLocalProvider(node) {
+                DrawInjectedNavigationNode(
+                    node = node,
+                    additionalCodeInNodeContext = defaultInitBlock,
+                )
+            }
+            SideEffect(initialMount::onApplied)
+        }
+    }
+    DrawStackNodes<Base>()
+}
+
+/** Attaches this composition to the chain's owner and draws its current navigation stack. */
+@Composable
+private fun <Base> InitNavigationContent(
     defaultStartChain: ConfigHolder.Chain<Base>?,
     configsRepo: NavigationConfigsRepo<Base>,
     nodesFactory: NavigationNodeFactory<Base>,
-    scope: CoroutineScope = rememberCoroutineScope(),
-    dropRedundantChainsOnRestore: Boolean = false,
-    rootChain: NavigationChain<Base> = NavigationChain(null, nodesFactory),
-    defaultInitBlock: @Composable () -> Unit = {}
+    scope: CoroutineScope,
+    dropRedundantChainsOnRestore: Boolean,
+    rootChain: NavigationChain<Base>,
+    defaultNodeConfig: (() -> Base)? = null,
+    defaultInitBlock: @Composable (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
-    val logger = TagLogger("NavigationJob")
-    val subscope = scope.LinkedSupervisorScope()
-
-    logger.d { "Start enable saving of hierarchy" }
-    val savingJob = remember {
-        configsRepo.enableSavingHierarchy(
-            rootChain,
-            subscope,
+    val owner = scope.coroutineContext[Job]
+    var initialization by remember(rootChain, owner) { mutableStateOf<NavigationInitialization<Base>?>(null) }
+    LaunchedEffect(rootChain, owner) {
+        val attached = rootChain.initializeNavigation(
+            configsRepo = configsRepo,
+            scope = scope,
+            defaultStartChain = defaultStartChain,
+            defaultNodeConfig = defaultNodeConfig,
+            dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
         )
+        initialization = attached
+        attached?.lifetime?.join()
+        initialization = null
     }
-    val resultNodesFactory = remember {
-        NavigationNodeFactory<Base> { navigationChain, config ->
-            nodesFactory.createNode(navigationChain, config) ?.also {
-                it.chain.enableSavingHierarchy(
-                    configsRepo,
-                    subscope
-                )
-            }
-        }
-    }
-    val currentComposeInjectedChainsAndNodesIds = InternalLocalComposeInjectedChainsAndNodesProvider.current
-    doWithComposeInjectedChainsAndNodesInLocalProvider(
-        currentComposeInjectedChainsAndNodesIds
-    ) {
-        doWithNodesFactoryInLocalProvider(resultNodesFactory) {
-            logger.d { "Hierarchy saving enabled" }
-
-            val existsChain = configsRepo.get()
-
-            logger.d {
-                if (existsChain == null) {
-                    "Can't find exists chain. Using default one: $defaultStartChain"
+    val attached = initialization ?: return
+    val injected = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    doWithComposeInjectedChainsAndNodesInLocalProvider(injected) {
+        doWithNodesFactoryInLocalProvider(nodesFactory) {
+            doWithChainInLocalProvider(rootChain) {
+                if (defaultInitBlock != null) {
+                    DrawNavigationWithInitialContent(
+                        initialization = attached,
+                        defaultInitBlock = defaultInitBlock,
+                    )
                 } else {
-                    "Took exists stored chain $existsChain"
-                }
-            }
-
-            val restoredRootChain = remember {
-                restoreHierarchy<Base>(
-                    existsChain ?: defaultStartChain ?: ConfigHolder.Chain<Base>(null),
-                    factory = resultNodesFactory,
-                    rootChain = rootChain,
-                    dropRedundantChainsOnRestore = dropRedundantChainsOnRestore
-                )
-            }
-            restoredRootChain ?.let {
-                doWithChainInLocalProvider(it) {
-                    if (existsChain == null && defaultStartChain == null) {
-                        defaultInitBlock()
-                    }
                     DrawStackNodes<Base>()
                 }
-
-                it.start(subscope)
             }
         }
     }
 }
 
 /**
- * Creates root of navigation in current place
+ * Restores and draws [rootChain] using a navigation worker and saver owned by [scope]'s Job.
+ * Repeated mounts of the same chain with the same live Job reuse the existing initialization.
  *
- * @param defaultStartChain Config of default tree for navigation in case [configsRepo] contains no any information
- * about last used navigation
- * @param configsRepo Contains information about last saved navigation tree
- * @param nodesFactory Provides opportunity to create [dev.inmo.navigation.core.NavigationNode] from their configs
- * @param scope Will be used to create [LinkedSupervisorScope] which will be the root [CoroutineScope] for all navigation
- * operations
- * @param dropRedundantChainsOnRestore Drops chains with empty content
- * @param rootChain Default root chain where navigation will be rooted
+ * @param defaultStartChain Config used when the repository has no saved navigation.
+ * @param configsRepo Supplies the initial hierarchy and stores changes while the owner is active.
+ * @param nodesFactory Creates navigation nodes from their configs.
+ * @param scope Scope whose Job owns navigation independently of a renderer mount.
+ * @param dropRedundantChainsOnRestore Drops chains with empty content on restore.
+ * @param rootChain The chain to initialize and draw. The default chain belongs to the composition.
  */
 @Composable
 fun <Base> initNavigation(
@@ -140,29 +155,28 @@ fun <Base> initNavigation(
     nodesFactory: NavigationNodeFactory<Base>,
     scope: CoroutineScope = rememberCoroutineScope(),
     dropRedundantChainsOnRestore: Boolean = false,
-    rootChain: NavigationChain<Base> = NavigationChain(null, nodesFactory),
-) = initNavigation(
+    rootChain: NavigationChain<Base> = rememberNavigationRoot(nodesFactory),
+) = InitNavigationContent(
     defaultStartChain = defaultStartChain,
     configsRepo = configsRepo,
     nodesFactory = nodesFactory,
     scope = scope,
     dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
     rootChain = rootChain,
-    defaultInitBlock = {}
 )
 
-
 /**
- * Creates root of navigation in current place
+ * Restores and draws [rootChain] using a navigation worker and saver owned by [scope]'s Job.
+ * When there is no saved hierarchy, the first committed host runs [defaultInitBlock] in the
+ * context of the fallback node. Later mounts draw that hierarchy through the ordinary stack.
  *
- * @param defaultStartChain Config of default tree for navigation in case [configsRepo] contains no any information
- * about last used navigation
- * @param configsRepo Contains information about last saved navigation tree
- * @param nodesFactory Provides opportunity to create [dev.inmo.navigation.core.NavigationNode] from their configs
- * @param scope Will be used to create [LinkedSupervisorScope] which will be the root [CoroutineScope] for all navigation
- * operations
- * @param dropRedundantChainsOnRestore Drops chains with empty content
- * @param rootChain Default root chain where navigation will be rooted
+ * @param rootNodeConfig Config of the fallback node used when there is no saved hierarchy.
+ * @param configsRepo Supplies the initial hierarchy and stores changes while the owner is active.
+ * @param nodesFactory Creates navigation nodes from their configs.
+ * @param scope Scope whose Job owns navigation independently of a renderer mount.
+ * @param dropRedundantChainsOnRestore Drops chains with empty content on restore.
+ * @param rootChain The chain to initialize and draw. The default chain belongs to the composition.
+ * @param defaultInitBlock Initial content in the fallback node's context.
  */
 @Composable
 fun <Base> initNavigation(
@@ -171,18 +185,15 @@ fun <Base> initNavigation(
     nodesFactory: NavigationNodeFactory<Base>,
     scope: CoroutineScope = rememberCoroutineScope(),
     dropRedundantChainsOnRestore: Boolean = false,
-    rootChain: NavigationChain<Base> = NavigationChain(null, nodesFactory),
+    rootChain: NavigationChain<Base> = rememberNavigationRoot(nodesFactory),
     defaultInitBlock: @Composable NavigationNode<out Base, Base>.() -> Unit
-) = initNavigation(
+) = InitNavigationContent(
     defaultStartChain = null,
     configsRepo = configsRepo,
     nodesFactory = nodesFactory,
     scope = scope,
     dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
-    rootChain = rootChain
-) {
-    InjectNavigationNode(
-        rootNodeConfig,
-        additionalCodeInNodeContext = defaultInitBlock
-    )
-}
+    rootChain = rootChain,
+    defaultNodeConfig = { rootNodeConfig },
+    defaultInitBlock = defaultInitBlock,
+)

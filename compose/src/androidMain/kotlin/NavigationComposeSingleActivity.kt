@@ -5,13 +5,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import dev.inmo.kslog.common.d
 import dev.inmo.kslog.common.logger
 import dev.inmo.micro_utils.coroutines.launchSafelyWithoutExceptions
-import dev.inmo.micro_utils.coroutines.subscribeSafelyWithoutExceptions
 import dev.inmo.micro_utils.koin.getAllDistinct
 import dev.inmo.navigation.core.*
 import dev.inmo.navigation.core.extensions.onNodeAddedFlow
@@ -49,8 +49,10 @@ abstract class NavigationComposeSingleActivity<Base : Any> : AppCompatActivity()
             if (beforeIsDone.value) {
                 val rootChain = onStartNavigation(scope)
 
-                rootChain.onNodeAddedFlow.subscribeSafelyWithoutExceptions(scope) {
-                    showLoading.value = it.isEmpty()
+                LaunchedEffect(rootChain) {
+                    rootChain.onNodeAddedFlow.collect {
+                        showLoading.value = it.isEmpty()
+                    }
                 }
             }
         }
@@ -67,7 +69,8 @@ abstract class NavigationComposeSingleActivity<Base : Any> : AppCompatActivity()
     protected open suspend fun onBeforeStartNavigation() {}
     @Composable
     protected open fun onStartNavigation(scope: CoroutineScope): NavigationChain<Base> {
-        val rootChain = NavigationChain<Base>(null, nodeFactory = getKoin().nodeFactory())
+        val nodesFactory = remember { getKoin().nodeFactory<Base>() }
+        val rootChain = rememberNavigationRoot(nodesFactory)
 
         initNavigation(
             defaultStartChain = createInitialConfigChain(),
@@ -77,7 +80,7 @@ abstract class NavigationComposeSingleActivity<Base : Any> : AppCompatActivity()
                 "navigation",
                 getKoin().get()
             ),
-            nodesFactory = getKoin().nodeFactory(),
+            nodesFactory = nodesFactory,
             dropRedundantChainsOnRestore = true,
             scope = scope,
             rootChain = rootChain

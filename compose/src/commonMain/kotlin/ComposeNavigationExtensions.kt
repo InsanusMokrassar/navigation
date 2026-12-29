@@ -196,6 +196,24 @@ internal fun <Base> NavigationNode<*, Base>.Use(
     }
 }
 
+/** Draws an existing injected node in its slot and excludes it from the normal stack drawer. */
+@Composable
+internal fun <Base> DrawInjectedNavigationNode(
+    node: NavigationNode<out Base, Base>,
+    onDismiss: (suspend NavigationNode<*, Base>.() -> Unit)? = null,
+    additionalCodeInNodeContext: @Composable (NavigationNode<out Base, Base>.() -> Unit)? = null,
+) {
+    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    remember(provider, node) { provider.nodes.add(node) }
+    DisposableEffect(provider, node) {
+        onDispose {
+            provider.nodes.remove(node)
+        }
+    }
+    node.Use(onDismiss, additionalCodeInNodeContext)
+    DrawNode(node)
+}
+
 /**
  * Calls [NavigationChain.push] on [this] receiver and [Use] returned [NavigationNode] with passing of
  * [onDismiss] and [additionalCodeInNodeContext] to it
@@ -215,19 +233,12 @@ internal fun <Base> PushAndDrawNodeInStack(
             chain.drop(currentValue)
         }
     }
-    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
-    node.value ?.let {
-        remember { provider.nodes.add(it) }
-        DisposableEffect(provider, it) {
-            onDispose {
-                provider.nodes.remove(it)
-            }
-        }
-    }
-    node.value ?.Use(onDismiss, additionalCodeInNodeContext)
-
-    node.value ?.let {
-        DrawNode(it)
+    node.value?.let {
+        DrawInjectedNavigationNode(
+            node = it,
+            onDismiss = onDismiss,
+            additionalCodeInNodeContext = additionalCodeInNodeContext,
+        )
     }
 }
 

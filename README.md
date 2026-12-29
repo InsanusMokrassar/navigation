@@ -26,9 +26,15 @@ There are several types of artifacts:
 
 ## Compose hosts
 
-Use `dev.inmo.navigation.compose.DrawNavigation(rootChain, nodesFactory)` to draw an existing
-`NavigationChain`. The caller owns starting the chain, restoring and saving its hierarchy, and
-disposing it. The composition can be replaced while the chain's worker stays active.
+Both Compose `initNavigation` overloads restore the chain once and keep its worker and saver under
+the supplied scope's `Job`. Pass the same root and an owner scope that outlives the composition to
+keep navigation running across renderer replacements. Cancelling the owner stops its worker and
+saver. A new owner can use the existing hierarchy after the previous owner stops. Dispose a supplied
+root when it is permanently retired. A scope without a `Job` keeps the binding on the chain's own
+lifetime.
+
+The root-config overload mounts `defaultInitBlock` in the fallback node's context if there is no
+saved hierarchy. Later mounts draw the resulting hierarchy with the normal stack drawer.
 
 ## Android Fragment hosts
 
