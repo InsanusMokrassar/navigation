@@ -1,5 +1,7 @@
 # Navigation Changelog
 
+## 0.12.0
+
 ## 0.11.1
 
 * `Versions`:
