@@ -1,5 +1,10 @@
 # Navigation Changelog
 
+## 0.12.0
+
+* `Versions`:
+  * `MicroUtils`: `0.33.1` -> `0.34.0`
+
 ## 0.11.1
 
 * `Versions`:
