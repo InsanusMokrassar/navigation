@@ -38,7 +38,12 @@ A scope without a `Job` uses the chain's lifetime.
 
 Compose disposes a root it creates when its host leaves. Dispose a supplied root when the session
 ends. With `rootNodeConfig` and no saved hierarchy, the first host to apply the initial frame
-runs `defaultInitBlock` in the fallback node's context. Later hosts draw the resulting hierarchy.
+runs `defaultInitBlock` in the fallback node's context. Saving waits for the injected nodes
+from that frame to reach their stacks. Later hosts draw the resulting hierarchy.
+
+A host joining during a pause animation can draw the outgoing subtree, including an entry
+already removed by `reversedReplace`. Leaving the last drawing composition releases the
+Compose animation wait. Application work in `onBeforePause` continues under the session Job.
 
 ## JavaScript hosts
 

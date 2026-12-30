@@ -2,8 +2,10 @@ package dev.inmo.navigation.compose
 
 import androidx.compose.runtime.*
 import dev.inmo.micro_utils.coroutines.subscribeLoggingDropExceptions
+import dev.inmo.navigation.core.InternalNavigationApi
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationChainId
+import dev.inmo.navigation.core.NavigationInjection
 import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.extensions.onChainRemovedFlow
 import dev.inmo.navigation.core.onDestroyFlow
@@ -22,6 +24,15 @@ private class DrawingChildren(private val parent: DrawingChildren?) {
 
 private val LocalDrawingChildren = compositionLocalOf<DrawingChildren?> { null }
 
+/** A new renderer has no local counts yet. Include descendants still drawing on another host. */
+@OptIn(InternalNavigationApi::class)
+private fun NavigationNode<*, *>.hasDrawingDescendant(): Boolean = subchainsFlow.value.any { branch ->
+    fun drawing(node: NavigationNode<*, *>): Boolean =
+        (node is ComposeNode && node.drawerState.value != null) || node.hasDrawingDescendant()
+
+    branch.outgoingNode.value?.let(::drawing) == true || branch.stackFlow.value.any(::drawing)
+}
+
 /** Tracks a drawer for exactly as long as its content is composed, including outgoing animations. */
 @Composable
 internal fun <Base> DrawNode(
@@ -31,11 +42,19 @@ internal fun <Base> DrawNode(
     val parentDrawingChildren = LocalDrawingChildren.current
     val drawingChildren = remember(parentDrawingChildren, node) { DrawingChildren(parentDrawingChildren) }
     val requestedDrawer = if (node is ComposeNode) node.drawerState.collectAsState().value else null
-    var previousDrawer by remember(node) { mutableStateOf(requestedDrawer) }
-    // A parent pauses before its descendants, whose animations still need the parent's composition.
-    val drawer = requestedDrawer ?: previousDrawer.takeIf { drawingChildren.count > 0 }
-    val drawing = if (node is ComposeNode) drawer != null else drawSubchains || drawingChildren.count > 0
-    SideEffect { previousDrawer = drawer }
+    // During the first frame the previous host may be paused inside a child's animation.
+    // After apply, use only this composition's counts so a frozen host cannot pin its parent.
+    var inheritChildren by remember(key1 = node) {
+        mutableStateOf(value = requestedDrawer == null && node.hasDrawingDescendant())
+    }
+    if (inheritChildren) {
+        SideEffect {
+            inheritChildren = false
+        }
+    }
+    val hasChildren = inheritChildren || drawingChildren.count > 0
+    val drawer = requestedDrawer ?: if (node is ComposeNode && hasChildren) node.onDrawLambda else null
+    val drawing = if (node is ComposeNode) drawer != null else drawSubchains || hasChildren
 
     // Only requested Compose drawers contribute activity; empty containers and retained drawers do not.
     val activeDrawer = requestedDrawer != null
@@ -60,25 +79,31 @@ internal fun <Base> DrawNode(
     }
     return drawing
 }
+
 /**
  * Draws the latest node and keeps outgoing compositions until their drawers and descendants finish pausing.
  */
+@OptIn(InternalNavigationApi::class)
 @Composable
 internal fun <Base> DrawStackNodes() {
     val chain = getChainFromLocalProvider<Base>() ?: return
     val stack = chain.stackFlow.collectAsState()
     val latestNode = stack.value.lastOrNull()
+    val outgoing = chain.outgoingNode.collectAsState().value
     val provider = rememberComposeInjectedChainsAndNodes()
     var retainedNodes by remember(chain) { mutableStateOf(emptyList<NavigationNode<out Base, Base>>()) }
     val drawingNodes = mutableListOf<NavigationNode<out Base, Base>>()
-    // Reversed replacement removes the old entry before awaiting its pause animation.
-    (retainedNodes + stack.value).distinct().forEach { node ->
+    // A host attaching during a reversed replacement can finish an animation in the old subtree.
+    (retainedNodes + listOfNotNull(outgoing) + stack.value).distinct().forEach { node ->
         key(node, node.hashCode()) {
-            if (node is ComposeNode || node === latestNode || node in retainedNodes) {
-                doWithNodeInLocalProvider(node) {
-                    if (node !in provider.nodes) {
-                        if (DrawNode(node, drawSubchains = node === latestNode)) drawingNodes.add(node)
-                    }
+            val drawSubchains = node === latestNode || node === outgoing
+            if (node !in provider.nodes) {
+                doWithNodeInLocalProvider(node = node) {
+                    val drawn = DrawNode(
+                        node = node,
+                        drawSubchains = drawSubchains,
+                    )
+                    if (drawn) drawingNodes.add(node)
                 }
             }
         }
@@ -137,9 +162,35 @@ internal fun <Base> DrawChain(
 }
 
 /**
+ * Exclude an injected entry before this frame reaches the regular stack drawer. A discarded
+ * frame never runs disposal effects, so release its temporary registration on abandonment too.
+ */
+@Composable
+private fun <T> MutableSet<T>.RegisterInjection(entry: T) {
+    remember(
+        key1 = this,
+        key2 = entry,
+    ) {
+        val added = add(element = entry)
+        object : RememberObserver {
+            override fun onRemembered() = Unit
+
+            override fun onForgotten() {
+                remove(element = entry)
+            }
+
+            override fun onAbandoned() {
+                if (added) remove(element = entry)
+            }
+        }
+    }
+}
+
+/**
  * Creates one branch on the current parent. A child inherits its parent’s factory, so a
  * replacement factory from the rendering composition cannot create an extra child.
  */
+@OptIn(InternalNavigationApi::class)
 @Composable
 fun <Base> InjectNavigationChain(
     onDismiss: (suspend NavigationChain<Base>.() -> Unit)? = null,
@@ -147,6 +198,7 @@ fun <Base> InjectNavigationChain(
     beforeNodes: @Composable NavigationChain<Base>.() -> Unit
 ) {
     val rootNode = getNodeFromLocalProvider<Base>()
+    val host = LocalInitialHost.current
     val chain = if (rootNode == null) {
         val factory = getNodesFactoryFromLocalProvider<Base>()
         remember(key1 = factory) {
@@ -158,18 +210,24 @@ fun <Base> InjectNavigationChain(
         }
     } else {
         remember(key1 = rootNode) {
-            rootNode.createEmptySubChain(id = id)
-        }
+            RememberedInjection(
+                host = host,
+                draft = NavigationInjection.branch(
+                    parent = rootNode,
+                    id = id,
+                ),
+            )
+        }.value
     }
     val provider = rememberComposeInjectedChainsAndNodes()
-    remember(chain) { provider.chains.add(chain) }
-    DisposableEffect(provider, chain) {
-        onDispose {
-            provider.chains.remove(chain)
+    provider.chains.RegisterInjection(entry = chain)
+    doWithComposeInjectedChainsAndNodesInLocalProvider(composeInjectedChainsAndNodes = provider) {
+        doWithChainInLocalProvider(chain = chain) {
+            DrawChain(
+                onDismiss = onDismiss,
+                beforeNodes = beforeNodes,
+            )
         }
-    }
-    doWithChainInLocalProvider(chain) {
-        DrawChain(onDismiss, beforeNodes)
     }
 }
 
@@ -196,7 +254,7 @@ internal fun <Base> NavigationNode<*, Base>.Use(
     onDismiss: (suspend NavigationNode<*, Base>.() -> Unit)? = null,
     actionInContext: @Composable() (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
-    key(this, actionInContext) {
+    key(this) {
         doWithNodeInLocalProvider(this) {
             actionInContext ?.invoke(this)
         }
@@ -221,20 +279,21 @@ internal fun <Base> DrawInjectedNavigationNode(
     additionalCodeInNodeContext: @Composable (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
     val provider = rememberComposeInjectedChainsAndNodes()
-    remember(provider, node) { provider.nodes.add(node) }
-    DisposableEffect(provider, node) {
-        onDispose {
-            provider.nodes.remove(node)
-        }
+    provider.nodes.RegisterInjection(entry = node)
+    doWithNodeInLocalProvider(node = node) {
+        DrawNode(node = node)
     }
-    node.Use(onDismiss, additionalCodeInNodeContext)
-    DrawNode(node)
+    node.Use(
+        onDismiss = onDismiss,
+        actionInContext = additionalCodeInNodeContext,
+    )
 }
 
 /**
  * Calls [NavigationChain.push] on [this] receiver and [Use] returned [NavigationNode] with passing of
  * [onDismiss] and [additionalCodeInNodeContext] to it
  */
+@OptIn(InternalNavigationApi::class)
 @Composable
 internal fun <Base> PushAndDrawNodeInStack(
     config: Base,
@@ -242,21 +301,32 @@ internal fun <Base> PushAndDrawNodeInStack(
     additionalCodeInNodeContext: @Composable() (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
     val chain = getChainFromLocalProvider<Base>() ?: return
-    val node = remember(key1 = chain) {
+    val host = LocalInitialHost.current
+    val previous = remember(key1 = chain) {
         mutableStateOf<NavigationNode<out Base, Base>?>(value = null)
     }
-    // Queue the child in the same apply pass that commits the host's initial content.
-    SideEffect(
+    // Compose the entire nested graph in one frame. An abandoned frame publishes nothing.
+    val node = remember(
         key1 = chain,
         key2 = config,
     ) {
-        val currentValue = node.value
-        node.value = chain.push(config = config)
-        if (currentValue != null) {
-            chain.drop(node = currentValue)
+        NavigationInjection.node(
+            chain = chain,
+            config = config,
+        )?.let {
+            RememberedInjection(
+                host = host,
+                draft = it,
+            )
         }
+    }?.value
+
+    SideEffect(key1 = node) {
+        val old = previous.value
+        previous.value = node
+        if (old != null && old !== node) chain.drop(node = old)
     }
-    node.value?.let {
+    node?.let {
         DrawInjectedNavigationNode(
             node = it,
             onDismiss = onDismiss,

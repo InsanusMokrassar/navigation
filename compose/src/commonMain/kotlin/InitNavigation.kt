@@ -1,11 +1,13 @@
 package dev.inmo.navigation.compose
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -20,6 +22,7 @@ import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 
 /** Keeps the composition-created root stable and disposes it when its host leaves. */
 @Composable
@@ -46,32 +49,41 @@ private fun <Base> DrawNavigationWithInitialContent(
     val source = initial?.first as? ComposeNavigationFallback<*>
     if (source != null) {
         val node = initial.second
-        var presentation by remember {
-            mutableStateOf<Presentation?>(value = null)
+        var ready by remember {
+            mutableStateOf(value = false)
         }
-        LaunchedEffect(key1 = source) {
-            val attempt = source.acquire(run = initialization)
-            presentation = attempt
-            if (attempt is Presentation.Host) {
-                try {
-                    node.lifetime.join()
-                    presentation = Presentation.Applied
-                } finally {
-                    source.release(host = attempt)
-                }
-            }
+        LaunchedEffect(key1 = node) {
+            // No host reserves the initial node while waiting for its next frame.
+            ready = true
+            node.lifetime.join()
+            ready = false
         }
+        if (!ready) return
 
-        val attempt = presentation ?: return
+        var retry by remember {
+            mutableIntStateOf(value = 0)
+        }
+        val attempt = remember(key1 = retry) {
+            source.acquire(run = initialization)
+        }
+        if (attempt == null) {
+            LaunchedEffect(key1 = retry) {
+                source.presentation.first {
+                    it !is Presentation.Host || !it.run.isActive
+                }
+                retry++
+            }
+            return
+        }
         if (attempt is Presentation.Host && initialization.isActive && node.lifetime.isActive) {
-            doWithNodeInLocalProvider(node = node) {
+            CompositionLocalProvider(LocalInitialHost provides attempt) {
                 DrawInjectedNavigationNode(
                     node = node,
                     additionalCodeInNodeContext = defaultInitBlock,
                 )
             }
             SideEffect(key1 = attempt) {
-                source.applied(host = attempt)
+                attempt.finishFrame()
             }
         }
     }

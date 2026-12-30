@@ -1,7 +1,6 @@
 package dev.inmo.navigation.core
 
 import dev.inmo.kslog.common.*
-import dev.inmo.micro_utils.common.diff
 import dev.inmo.micro_utils.common.withReplacedAt
 import dev.inmo.micro_utils.coroutines.*
 import dev.inmo.navigation.core.extensions.*
@@ -20,6 +19,9 @@ class NavigationChain<Base>(
 
     /** The sole owner of this chain's worker, installed before either startup path dispatches. */
     internal val binding = MutableStateFlow<NavigationOwnerBinding<Base>?>(value = null)
+
+    /** Only the latest standalone request may succeed a worker that is still stopping. */
+    private val pendingStart = MutableStateFlow<Job?>(value = null)
 
     /** Remains true across worker restarts once the initial hierarchy has been installed. */
     internal var initialized = false
@@ -40,13 +42,22 @@ class NavigationChain<Base>(
     internal val stack
         get() = stackFlow.value
 
+    /** Retains a reversed replacement's previous entry until its teardown ends. */
+    private val _outgoingNode = MutableStateFlow<NavigationNode<out Base, Base>?>(value = null)
+
+    /**
+     * The node leaving during [reversedReplace], or null outside that transition.
+     * Renderers attaching after the stack changes can still draw its pending pause animation.
+     */
+    @InternalNavigationApi
+    val outgoingNode: StateFlow<NavigationNode<out Base, Base>?> = _outgoingNode.asStateFlow()
+
     /** Commands stay in this FIFO until a worker holds the mutation lock and can run them. */
     private val nodesChangesChannel = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
 
     /** Only the wakeup can be lost when a suspended receiver is cancelled. */
     private val changesAvailable = Channel<Unit>(capacity = Channel.CONFLATED)
     private val nodesChangesMutex = Mutex()
-    private var isDestroyingSubtree = false
 
     /** Signals the worker after publishing a command. Returns false if the queue is closed. */
     private fun enqueueChange(change: suspend () -> Unit): Boolean {
@@ -86,6 +97,7 @@ class NavigationChain<Base>(
 
     /** Releases the current binding and its fallback on permanent disposal. */
     private fun cancelBinding() {
+        pendingStart.value?.cancel()
         binding.value?.lifetime?.cancel()
         fallback.value = null
     }
@@ -111,17 +123,40 @@ class NavigationChain<Base>(
         cancelBinding()
     }
 
+    /** Detaches only after all teardown callbacks finish. An interrupted branch remains usable. */
+    private fun detachFromParent() {
+        parentNode?._subchainsFlow?.let { subchains ->
+            subchains.value = subchains.value.filterNot {
+                it === this
+            }
+            dispose()
+        }
+    }
+
+    /**
+     * The removing ancestor owns teardown even when this branch has no worker. The mutex keeps
+     * pending commands in the queue until the branch is disposed or its destruction is interrupted.
+     */
     private suspend fun destroySubtree() {
         nodesChangesMutex.withLock {
-            // Run in the removing ancestor's scope, even if this chain has no
-            // worker. Queued updates must not revive an explicitly removed subtree.
-            isDestroyingSubtree = true
-            stack.forEach { node ->
-                node.changeState(minOf(node.state, NavigationNodeState.STARTED))
-                node.subchains.forEach { it.destroySubtree() }
-                node.changeState(NavigationNodeState.NEW)
-                node.lifetime.cancel()
+            try {
+                stack.forEach { node ->
+                    node.changeState(newState = minOf(node.state, NavigationNodeState.STARTED))
+                    node.subchains.forEach {
+                        it.destroySubtree()
+                    }
+                    node.changeState(newState = NavigationNodeState.NEW)
+                    node.lifetime.cancel()
+                }
+            } catch (failure: Throwable) {
+                // A later sibling may fail after an earlier one was permanently destroyed.
+                _stackFlow.value = stack.filter { node ->
+                    if (!node.lifetime.isActive) nodesIds.remove(node.id)
+                    node.lifetime.isActive
+                }
+                throw failure
             }
+            detachFromParent()
         }
     }
 
@@ -142,17 +177,23 @@ class NavigationChain<Base>(
         _stackFlow.value += nodes
     }
 
-    /** Publishes a node that has already been created for this chain. */
-    private fun enqueuePush(newNode: NavigationNode<out Base, Base>) {
+    /** Signals publication only after the node can be included in a hierarchy snapshot. */
+    internal fun enqueuePush(
+        newNode: NavigationNode<out Base, Base>,
+        onPublished: (() -> Unit)? = null,
+    ) {
         enqueueChange {
             log.d { "Adding node $newNode with config ${newNode.config}" }
             nodesIds[newNode.id] = newNode
             _stackFlow.value += newNode
+            onPublished?.invoke()
             log.d { "$newNode now in stack: $stack" }
         }
     }
 
-    fun push(config: Base): NavigationNode<out Base, Base>? = createNodeForPush(config)?.also(::enqueuePush)
+    fun push(config: Base): NavigationNode<out Base, Base>? = createNodeForPush(config)?.also {
+        enqueuePush(newNode = it)
+    }
 
     fun pop(): NavigationNode<out Base, Base>? {
         return stack.lastOrNull() ?.apply {
@@ -176,6 +217,7 @@ class NavigationChain<Base>(
         return node
     }
 
+    /** Pause and child teardown can be interrupted while the entry still belongs to this stack. */
     private suspend fun removeNode(node: NavigationNode<*, Base>) {
         if (stack.none { it === node }) return
         node.changeState(minOf(node.state, NavigationNodeState.STARTED))
@@ -191,16 +233,11 @@ class NavigationChain<Base>(
         }
         log.d { "Stack after removing of $node: ${stackFlow.value.joinToString("; ") { it.toString() }}" }
 
-        node.changeState(NavigationNodeState.NEW)
-        node.lifetime.cancel()
         nodesIds.remove(node.id)
-    }
-
-    private fun detachFromParent() {
-        // Detaching cancels this chain's scope, so finish destruction first.
-        parentNode?._subchainsFlow?.let { subchains ->
-            subchains.value = subchains.value.filterNot { it === this }
-            dispose()
+        try {
+            node.changeState(newState = NavigationNodeState.NEW)
+        } finally {
+            node.finishRemoval()
         }
     }
 
@@ -233,6 +270,7 @@ class NavigationChain<Base>(
         return node to newNode
     }
 
+    /** Publishes the replacement before pausing and retiring the outgoing node. */
     fun reversedReplace(
         node: NavigationNode<*, Base>,
         config: Base
@@ -243,14 +281,23 @@ class NavigationChain<Base>(
 
         enqueueChange {
             val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return@enqueueChange
-            _stackFlow.value = stack.withReplacedAt(i) { newNode }
-            nodesIds.remove(node.id)
-            nodesIds[newNode.id] = newNode
+            _outgoingNode.value = node
+            try {
+                _stackFlow.value = stack.withReplacedAt(i) {
+                    newNode
+                }
+                nodesIds.remove(node.id)
+                nodesIds[newNode.id] = newNode
 
-            node.changeState(minOf(node.state, NavigationNodeState.STARTED))
-            node.subchains.forEach { it.destroySubtree() }
-            node.changeState(NavigationNodeState.NEW)
-            node.lifetime.cancel()
+                node.changeState(newState = minOf(node.state, NavigationNodeState.STARTED))
+                node.subchains.forEach {
+                    it.destroySubtree()
+                }
+                node.changeState(newState = NavigationNodeState.NEW)
+            } finally {
+                node.finishRemoval()
+                _outgoingNode.value = null
+            }
         }
 
         return node to newNode
@@ -296,7 +343,7 @@ class NavigationChain<Base>(
                 nodesChangesMutex.withLock {
                     currentCoroutineContext().ensureActive()
                     val change = nodesChangesChannel.tryReceive().getOrNull() ?: return
-                    if (!isDestroyingSubtree) change()
+                    change()
                 }
             } catch (failure: Throwable) {
                 // A callback may throw CancellationException without cancelling this worker.
@@ -333,18 +380,15 @@ class NavigationChain<Base>(
             .subscribeLoggingDropExceptions(scope = scope) {
                 actualizeStackStates()
                 nodeToJobMutex.withLock {
-                    it.removed.forEach { (_, it) ->
-                        nodeToJob.remove(it.id) ?.cancel()
-                    }
-                    it.replaced.forEach { (old, new) ->
-                        nodeToJob.remove(new.value.id) ?.cancel()
-                        nodeToJob[new.value.id] = new.value.start(scope = scope)
-                        nodeToJob.remove(old.value.id) ?.cancel()
-                    }
-                    it.added.forEach { (_, it) ->
-                        nodeToJob.remove(it.id) ?.cancel()
-                        nodeToJob[it.id] = it.start(scope = scope)
-                    }
+                    it.forEachMembershipChange(
+                        onRemoved = { node ->
+                            nodeToJob.remove(node.id)?.cancel()
+                        },
+                        onAdded = { node ->
+                            nodeToJob.remove(node.id)?.cancel()
+                            nodeToJob[node.id] = node.start(scope = scope)
+                        },
+                    )
                 }
             }
 
@@ -359,29 +403,46 @@ class NavigationChain<Base>(
         }
     }
 
-    /** Starts only if the slot still matches the completed run or empty slot we observed. */
-    private fun tryStartStandalone(
-        scope: CoroutineScope,
-        previous: NavigationOwnerBinding<Base>?,
-    ): Job? {
-        val run = NavigationOwnerBinding<Base>(
-            owner = scope.coroutineContext[Job] ?: lifetime,
-            managed = false,
-        )
-        val installed = installBinding(
-            expected = previous,
-            binding = run,
-        )
-        if (!installed) return null
+    /**
+     * Registers the successor before its first suspension. Keep the actual worker in [binding]
+     * until it stops so newer requests never have to wait for superseded callers to be dispatched.
+     *
+     * @return The admitted run, an existing managed run to observe, or null after cancellation.
+     */
+    private suspend fun claimStandalone(run: NavigationOwnerBinding<Base>): NavigationOwnerBinding<Base>? {
+        pendingStart.getAndUpdate {
+            run.lifetime
+        }?.cancel()
+        try {
+            while (lifetime.isActive) {
+                val previous = binding.value
+                if (!run.lifetime.isActive) return null
+                if (previous != null && !previous.lifetime.isCompleted) {
+                    if (previous.managed && previous.owner.isActive && previous.lifetime.isActive) return previous
+                    previous.lifetime.cancelAndJoin()
+                    continue
+                }
 
-        startWorker(scope = CoroutineScope(context = scope.coroutineContext + run.lifetime))
-        return run.lifetime
+                val installed = installBinding(
+                    expected = previous,
+                    binding = run,
+                    retainOnConflict = true,
+                )
+                if (installed) return run
+            }
+            return null
+        } finally {
+            pendingStart.compareAndSet(
+                expect = run.lifetime,
+                update = null,
+            )
+        }
     }
 
     /**
-     * Starts a standalone worker, replacing an earlier standalone run after it stops.
+     * Starts a standalone worker once the previous run stops. Only the latest pending start runs.
      * Cancelling the returned job stops that worker while keeping the hierarchy restartable.
-     * When [initializeNavigation] owns this chain, the returned job only waits for that run.
+     * While [initializeNavigation] has a live owner, the returned job only waits for that run.
      * Cancelling the observer leaves navigation and saving active.
      *
      * @throws IllegalStateException if this chain has been disposed.
@@ -390,35 +451,23 @@ class NavigationChain<Base>(
         check(lifetime.isActive) {
             "Cannot start a disposed navigation chain"
         }
-        while (scope.isActive) {
-            val previous = binding.value
-            if (previous != null && !previous.lifetime.isCompleted) {
-                if (previous.managed) {
-                    return scope.launch {
-                        previous.lifetime.join()
-                    }
-                }
-                previous.lifetime.cancel()
-                if (!previous.lifetime.isCompleted) {
-                    // Leave the old run registered until all its subscriptions have stopped.
-                    return scope.launch {
-                        previous.lifetime.join()
-                        if (lifetime.isActive) {
-                            tryStartStandalone(
-                                scope = this,
-                                previous = null,
-                            )
-                        }
-                    }
+        val run = NavigationOwnerBinding<Base>(
+            owner = scope.coroutineContext[Job] ?: lifetime,
+            managed = false,
+        )
+        val workerScope = CoroutineScope(context = scope.coroutineContext + run.lifetime)
+        workerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!isActive) return@launch
+            when (val admitted = claimStandalone(run = run)) {
+                null -> run.lifetime.cancel()
+                run -> if (isActive) startWorker(scope = workerScope)
+                else -> {
+                    admitted.lifetime.join()
+                    run.lifetime.complete()
                 }
             }
-
-            return tryStartStandalone(
-                scope = scope,
-                previous = previous,
-            ) ?: continue
         }
-        return Job(parent = scope.coroutineContext[Job])
+        return run.lifetime
     }
 
     override fun toString(): String {

@@ -25,7 +25,18 @@ abstract class ComposeNode<Config : Base, Base>(
         get() = _configState.value
         set(value) { _configState.value = value }
     internal val drawerState: MutableRedeliverStateFlow<(@Composable () -> Unit)?> = MutableRedeliverStateFlow(null)
-    private val onDrawLambda: @Composable () -> Unit = { onDraw() }
+
+    /** Also draws a paused parent while its descendants finish an animation on a new host. */
+    internal val onDrawLambda: @Composable () -> Unit by lazy {
+        // lifetime reads the open chain property, so the subclass must be fully constructed.
+        lifetime.invokeOnCompletion {
+            drawerState.value = null
+        }
+        val draw: @Composable () -> Unit = {
+            onDraw()
+        }
+        draw
+    }
 
     override fun onResume() {
         super.onResume()

@@ -51,7 +51,7 @@ class ComposeNavigationFallbackTests {
             runCurrent()
             val node = root.stackFlow.value.single()
             val abandoned = assertIs<Presentation.Host>(value = source.acquire(run = first))
-            source.release(host = abandoned)
+            abandoned.onAbandoned()
             val stalled = assertIs<Presentation.Host>(value = source.acquire(run = first))
             owner.cancel()
             runCurrent()
@@ -68,11 +68,13 @@ class ComposeNavigationFallbackTests {
                 expected = node,
                 actual = next.fallback?.second,
             )
-            source.applied(host = stalled)
             val current = assertIs<Presentation.Host>(value = source.acquire(run = next))
-            source.release(host = stalled)
-            source.applied(host = current)
-            source.release(host = current)
+            stalled.onRemembered()
+            assertFalse(actual = stalled.installed)
+            stalled.onForgotten()
+            current.onRemembered()
+            current.finishFrame()
+            current.onForgotten()
             assertSame(
                 expected = Presentation.Applied,
                 actual = source.acquire(run = next),

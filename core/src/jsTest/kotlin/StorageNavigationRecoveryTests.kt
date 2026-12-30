@@ -3,6 +3,7 @@ package dev.inmo.navigation.core
 import dev.inmo.navigation.core.configs.NavigationNodeDefaultConfig
 import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
+import dev.inmo.navigation.core.repo.storeHierarchy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -391,6 +392,150 @@ class StorageNavigationRecoveryTests {
                 global.MutationObserver = originalObserver
                 js("delete globalThis.document")
             }
+        }
+    }
+
+    /** A second JS attachment cancelled before the next dispatcher turn must stop the shared run. */
+    @Test
+    fun cancellingSecondHostBeforeDispatchStopsSharedNavigation() = runTest {
+        val owner = SupervisorJob()
+        val scope = CoroutineScope(context = owner + StandardTestDispatcher(scheduler = testScheduler))
+        val repo = NavigationConfigsRepo.InMemory<TestConfig>()
+        val factory = NavigationNodeFactory<TestConfig> { chain, config ->
+            MutableNode(
+                chain = chain,
+                config = config,
+            )
+        }
+        val root = NavigationChain(
+            parentNode = null,
+            nodeFactory = factory,
+        )
+        fun mount() = initNavigation(
+            startChain = holder(id = "default"),
+            configsRepo = repo,
+            scope = scope,
+            rootChain = root,
+            nodesFactory = factory,
+        )
+        try {
+            val first = mount()
+            runCurrent()
+            val second = mount()
+            second.cancel()
+            runCurrent()
+            val saved = repo.get()
+            root.push(config = TestConfig.Current(id = "extra"))
+            runCurrent()
+            assertEquals(
+                expected = saved,
+                actual = repo.get(),
+                message = "First active=${first.isActive}, second cancelled=${second.isCancelled}",
+            )
+            assertTrue(actual = first.isCancelled)
+            assertTrue(actual = owner.children.none())
+        } finally {
+            root.dispose()
+            owner.cancel()
+            runCurrent()
+        }
+    }
+
+    /** A remount in the same turn must wait for the cancelled run and resume the existing stack. */
+    private fun assertImmediateRemount(changeOwner: Boolean) = runTest {
+        val owner = SupervisorJob()
+        val scope = CoroutineScope(context = owner + StandardTestDispatcher(scheduler = testScheduler))
+        val repo = NavigationConfigsRepo.InMemory<TestConfig>()
+        val factory = NavigationNodeFactory<TestConfig>(::MutableNode)
+        val root = NavigationChain(
+            parentNode = null,
+            nodeFactory = factory,
+        )
+
+        fun mount(hostScope: CoroutineScope) = initNavigation(
+            startChain = holder(id = "home"),
+            configsRepo = repo,
+            scope = hostScope,
+            rootChain = root,
+            nodesFactory = factory,
+        )
+
+        try {
+            val first = mount(hostScope = scope)
+            runCurrent()
+            val home = root.stackFlow.value.single()
+
+            first.cancel()
+            val second = mount(hostScope = if (changeOwner) backgroundScope else scope)
+            val next = assertNotNull(actual = root.push(config = TestConfig.Current(id = "next")))
+            runCurrent()
+
+            assertTrue(actual = first.isCompleted)
+            assertTrue(actual = owner.isActive)
+            assertTrue(actual = second.isActive)
+            assertEquals(
+                expected = listOf(home, next),
+                actual = root.stackFlow.value,
+            )
+            assertEquals(
+                expected = NavigationNodeState.RESUMED,
+                actual = next.state,
+            )
+            assertEquals(
+                expected = root.storeHierarchy(),
+                actual = repo.get(),
+            )
+        } finally {
+            root.dispose()
+            owner.cancel()
+            runCurrent()
+        }
+    }
+
+    /** Reusing the owner must start a fresh run even before the first host finishes cancelling. */
+    @Test
+    fun immediateRemountWithSameOwnerResumesNavigation() = assertImmediateRemount(changeOwner = false)
+
+    /** A different owner can take over immediately after the old host's job is cancelled. */
+    @Test
+    fun immediateRemountWithNewOwnerResumesNavigation() = assertImmediateRemount(changeOwner = true)
+
+    /** The first frame can replace a restored stack using two queued commands. */
+    @Test
+    fun clearThenPushBeforeFirstDispatchReplacesRestoredStack() = runTest {
+        val repo = NavigationConfigsRepo.InMemory<TestConfig>(initial = holder(id = "old"))
+        val factory = NavigationNodeFactory<TestConfig> { chain, config ->
+            MutableNode(
+                chain = chain,
+                config = config,
+            )
+        }
+        val root = NavigationChain(
+            parentNode = null,
+            nodeFactory = factory,
+        )
+        try {
+            initNavigation(
+                startChain = holder(id = "default"),
+                configsRepo = repo,
+                scope = backgroundScope,
+                rootChain = root,
+                nodesFactory = factory,
+            )
+            root.clear()
+            val next = root.push(config = TestConfig.Current(id = "new"))
+            runCurrent()
+            assertEquals(
+                expected = listOf(next),
+                actual = root.stackFlow.value,
+            )
+            assertEquals(
+                expected = holder(id = "new"),
+                actual = repo.get(),
+            )
+        } finally {
+            root.dispose()
+            runCurrent()
         }
     }
 }

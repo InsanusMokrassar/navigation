@@ -4,11 +4,14 @@ import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
 import dev.inmo.navigation.core.repo.restoreHierarchy
 import dev.inmo.navigation.core.repo.storeHierarchy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -245,6 +248,99 @@ class NavigationInitializationTests {
             )
         } finally {
             root.dispose()
+        }
+    }
+
+    /** The latest start keeps processing commands after a superseded caller cancels its handle. */
+    @Test
+    fun onlyTheLatestStandaloneStartOwnsTheWorker() = runTest {
+        val chain = NavigationChain(
+            parentNode = null,
+            nodeFactory = factory,
+        )
+        try {
+            chain.start(scope = backgroundScope)
+            chain.push(config = "first")
+            runCurrent()
+            val second = chain.start(scope = backgroundScope)
+            val latest = chain.start(scope = backgroundScope)
+            runCurrent()
+            second.cancel()
+            runCurrent()
+            val next = chain.push(config = "next")
+            runCurrent()
+            assertTrue(actual = latest.isActive)
+            assertSame(
+                expected = next,
+                actual = chain.stackFlow.value.lastOrNull(),
+            )
+        } finally {
+            chain.dispose()
+        }
+    }
+
+    /** A cancelled descendant destruction leaves the old branch in the root. */
+    @Test
+    fun ownerChangeDuringChildDestructionKeepsTheLiveBranchUsable() = runTest {
+        val owner = owner()
+        val repo = NavigationConfigsRepo.InMemory<String>()
+        val entered = CompletableDeferred<Unit>()
+        val root = NavigationChain(
+            parentNode = null,
+            nodeFactory = NavigationNodeFactory<String> { current, config ->
+                object : NavigationNode<String, String>() {
+                    override val chain = current
+                    override val configState = MutableStateFlow(value = config)
+
+                    override suspend fun onBeforeDestroy() {
+                        if (config == "home") {
+                            entered.complete(value = Unit)
+                            awaitCancellation()
+                        }
+                    }
+                }
+            },
+        )
+        try {
+            root.initializeNavigation(
+                configsRepo = repo,
+                scope = owner,
+            )
+            val parent = checkNotNull(root.push(config = "layout"))
+            val (home, child) = checkNotNull(parent.createSubChain(config = "home"))
+            runCurrent()
+            assertEquals(
+                expected = NavigationNodeState.RESUMED,
+                actual = home.state,
+            )
+            root.drop(node = parent)
+            runCurrent()
+            assertTrue(actual = entered.isCompleted)
+            owner.cancel()
+            runCurrent()
+            root.initializeNavigation(
+                configsRepo = repo,
+                scope = backgroundScope,
+            )
+            runCurrent()
+            assertSame(
+                expected = parent,
+                actual = root.stackFlow.value.single(),
+            )
+            assertSame(
+                expected = child,
+                actual = parent.subchains.single(),
+            )
+            val accepted = checkNotNull(child.push(config = "next"))
+            runCurrent()
+            assertSame(
+                expected = accepted,
+                actual = child.stackFlow.value.lastOrNull(),
+                message = "Worker accepted push after restart but the live branch never applied it",
+            )
+        } finally {
+            root.dispose()
+            owner.cancel()
         }
     }
 }

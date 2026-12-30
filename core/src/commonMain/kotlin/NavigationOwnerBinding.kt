@@ -21,17 +21,21 @@ internal class NavigationOwnerBinding<Base>(
     val ready = CompletableDeferred<NavigationInitialization<Base>?>()
 }
 
-/** Reserves a chain before starting any work and releases the reservation after all children stop. */
+/**
+ * Reserves a chain before starting any work and releases it after all children stop.
+ * [retainOnConflict] lets a pending standalone request retry with its original cancellable job.
+ */
 internal fun <Base> NavigationChain<Base>.installBinding(
     expected: NavigationOwnerBinding<Base>?,
     binding: NavigationOwnerBinding<Base>,
+    retainOnConflict: Boolean = false,
 ): Boolean {
     val installed = this.binding.compareAndSet(
         expect = expected,
         update = binding,
     )
     if (!installed) {
-        binding.lifetime.cancel()
+        if (!retainOnConflict) binding.lifetime.cancel()
         return false
     }
 

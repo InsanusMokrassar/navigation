@@ -6,12 +6,15 @@ import dev.inmo.navigation.core.repo.enableSavingHierarchy
 import dev.inmo.navigation.core.repo.prepareHierarchy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** Read-only access to the current run. Only the owner or the chain can end it. */
@@ -105,6 +108,7 @@ private fun <Base> NavigationChain<Base>.restoreInitialHierarchy(
 }
 
 /** Starts one managed run, reusing an existing run only for the very same live owner. */
+@OptIn(InternalNavigationApi::class)
 private suspend fun <Base> NavigationChain<Base>.bindNavigation(
     configsRepo: NavigationConfigsRepo<Base>,
     scope: CoroutineScope,
@@ -162,10 +166,21 @@ private suspend fun <Base> NavigationChain<Base>.bindNavigation(
                 }
 
                 navigationScope.coroutineContext.ensureActive()
-                configsRepo.enableSavingHierarchy(
-                    listeningChain = this@bindNavigation,
-                    scope = navigationScope,
-                )
+                val ready = fallback.value?.first?.ready
+                navigationScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    // Never persist an incomplete initial graph. A popped fallback also ends the wait.
+                    if (ready != null && !ready.value) {
+                        ready.combine(fallback) { complete, initial ->
+                            complete || initial == null
+                        }.first {
+                            it
+                        }
+                    }
+                    configsRepo.enableSavingHierarchy(
+                        listeningChain = this@bindNavigation,
+                        scope = navigationScope,
+                    )
+                }
                 startWorker(scope = navigationScope)
                 run.ready.complete(
                     value = NavigationInitialization(
@@ -223,7 +238,7 @@ suspend fun <Base> NavigationChain<Base>.initializeNavigation(
     }
 }
 
-/** Returns a JS host job whose cancellation stops the shared navigation binding. */
+/** Cancelling this JS host job starts stopping the shared binding before another host can join it. */
 @PublishedApi
 internal fun <Base> NavigationChain<Base>.launchNavigation(
     configsRepo: NavigationConfigsRepo<Base>,
@@ -232,7 +247,8 @@ internal fun <Base> NavigationChain<Base>.launchNavigation(
     dropRedundantChainsOnRestore: Boolean,
 ): Job {
     val controller = SupervisorJob(parent = scope.coroutineContext[Job] ?: lifetime)
-    return CoroutineScope(context = scope.coroutineContext + controller).launch {
+    // Join an existing session before handing its cancellation handle to the caller.
+    return CoroutineScope(context = scope.coroutineContext + controller).launch(start = CoroutineStart.UNDISPATCHED) {
         val run = bindNavigation(
             configsRepo = configsRepo,
             scope = scope,
@@ -240,12 +256,19 @@ internal fun <Base> NavigationChain<Base>.launchNavigation(
             defaultNode = null,
             dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
         ) ?: return@launch
+
+        // A child Job receives cancellation immediately, even when this coroutine's
+        // finally block must wait for the next dispatcher turn.
+        val cancellation = Job(parent = coroutineContext[Job])
+        cancellation.invokeOnCompletion {
+            run.lifetime.cancel()
+        }
         try {
             run.ready.await()
             run.lifetime.join()
             if (run.lifetime.isCancelled) cancel()
         } finally {
-            run.lifetime.cancel()
+            cancellation.cancel()
         }
     }.also { job ->
         job.invokeOnCompletion {
