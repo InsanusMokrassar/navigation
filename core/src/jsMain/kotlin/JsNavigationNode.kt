@@ -2,10 +2,10 @@ package dev.inmo.navigation.core
 
 import dev.inmo.navigation.core.configs.NavigationNodeDefaultConfig
 import kotlinx.browser.document
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.w3c.dom.Element
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.MutationObserver
 
@@ -26,6 +26,17 @@ abstract class JsNavigationNode<Config : Base, Base : NavigationNodeDefaultConfi
 
     protected var observer: MutationObserver? = null
 
+    /** Removes the lifetime hook when a normal pause ends observation first. */
+    private var observerCleanup: DisposableHandle? = null
+
+    /** Releases the DOM references even when disposal skips [onPause]. */
+    private fun disconnectObserver() {
+        observer?.disconnect()
+        observer = null
+        _htmlElementStateFlow.value = null
+    }
+
+    /** Watches for changes to the target element until pause or permanent disposal. */
     override fun onResume() {
         super.onResume()
         inline fun refresh() {
@@ -41,13 +52,17 @@ abstract class JsNavigationNode<Config : Base, Base : NavigationNodeDefaultConfi
             observe(document, js("({childList: true, subtree: true, attributes: true})"))
         }
         refresh()
+        observerCleanup = lifetime.invokeOnCompletion {
+            disconnectObserver()
+        }
     }
 
+    /** Ends the current observation so a later resume can install a new observer. */
     override fun onPause() {
         super.onPause()
-        observer ?.disconnect()
-        observer = null
-        _htmlElementStateFlow.value = null
+        observerCleanup?.dispose()
+        observerCleanup = null
+        disconnectObserver()
     }
 
 }

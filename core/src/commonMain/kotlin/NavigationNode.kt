@@ -54,6 +54,34 @@ abstract class NavigationNode<Config : Base, Base>(
     private class StateChangeContext(key: CoroutineContext.Key<StateChangeContext>) : AbstractCoroutineContextElement(key)
     private val changeStateContextKey = object : CoroutineContext.Key<StateChangeContext> {}
 
+    /** Notifies waiters of remaining downward transitions without retrying interrupted callbacks. */
+    private fun finishRemovalTransitions(target: NavigationNodeState) {
+        if (state <= target) return
+        NavigationStateChangeList(
+            old = state,
+            new = target,
+        ).forEach { change ->
+            _statesFlow.value = change.to
+            _stateChanges.tryEmit(value = change)
+        }
+    }
+
+    /**
+     * Releases only a permanently removed entry. If teardown was interrupted, pause the parent,
+     * finish any remaining descendants and publish [NavigationNodeState.NEW] in lifecycle order.
+     * Completed transitions and application callbacks are never repeated.
+     */
+    internal fun finishRemoval() {
+        finishRemovalTransitions(target = NavigationNodeState.STARTED)
+        subchainsFlow.value.forEach { branch ->
+            branch.stack.forEach { child ->
+                child.finishRemoval()
+            }
+        }
+        finishRemovalTransitions(target = NavigationNodeState.NEW)
+        lifetime.cancel()
+    }
+
     /**
      * Transitions this node to the specified state by applying each required adjacent lifecycle change.
      *

@@ -1,10 +1,14 @@
 import dev.inmo.kslog.common.KSLog
 import dev.inmo.kslog.common.invoke
+import dev.inmo.navigation.core.InternalNavigationApi
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.NavigationNodeFactory
 import dev.inmo.navigation.core.NavigationNodeState
 import dev.inmo.navigation.core.extensions.dropAndAwaitDestroy
+import dev.inmo.navigation.core.initializeNavigation
+import dev.inmo.navigation.core.invokeOnAsync
+import dev.inmo.navigation.core.repo.NavigationConfigsRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -29,11 +33,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(
+    ExperimentalCoroutinesApi::class,
+    InternalNavigationApi::class,
+)
 class NavigationChainLifecycleRegressionTests : NavigationTest() {
     private class RecordingNode(
         override val chain: NavigationChain<String>,
@@ -279,6 +287,215 @@ class NavigationChainLifecycleRegressionTests : NavigationTest() {
         assertEquals(listOf(first, next), fixture.root.stackFlow.value)
         assertEquals(NavigationNodeState.RESUMED, next.state)
         assertTrue(fixture.reportedErrors.isEmpty())
+    }
+
+    /** A cancelled managed owner can still be draining its subscriptions when start is called. */
+    @Test
+    fun standaloneStartTakesOverAnAlreadyCancelledManagedRun() = runNavigationTest { fixture ->
+        val owner = SupervisorJob(parent = fixture.scope.coroutineContext[Job])
+        fixture.root.initializeNavigation(
+            configsRepo = NavigationConfigsRepo.InMemory(),
+            scope = CoroutineScope(context = fixture.scope.coroutineContext + owner),
+        )
+        val first = fixture.push(label = "first")
+
+        owner.cancel()
+        val latest = fixture.root.start(scope = fixture.scope)
+        val queued = assertNotNull(actual = fixture.root.push(config = "next"))
+        runCurrent()
+
+        assertTrue(actual = latest.isActive)
+        assertEquals(
+            expected = listOf(first, queued),
+            actual = fixture.root.stackFlow.value,
+        )
+        assertEquals(
+            expected = NavigationNodeState.RESUMED,
+            actual = queued.state,
+        )
+    }
+
+    /** A rapid second restart must supersede the pending worker without replaying the old pause. */
+    @Test
+    fun latestStartFinishesAnInterruptedReversedReplacement() = runNavigationTest { fixture ->
+        val outgoing = fixture.push(label = "outgoing")
+        val gate = DestroyGate()
+        outgoing.beforePause = gate::awaitRelease
+        val replacement = assertNotNull(
+            actual = fixture.root.reversedReplace(
+                node = outgoing,
+                config = "replacement",
+            ),
+        ).second
+        runCurrent()
+
+        assertTrue(actual = gate.entered.isCompleted)
+        assertSame(
+            expected = outgoing,
+            actual = fixture.root.outgoingNode.value,
+        )
+        assertSame(
+            expected = replacement,
+            actual = fixture.root.stackFlow.value.single(),
+        )
+
+        val inactiveScheduler = TestCoroutineScheduler()
+        val inactiveScope = CoroutineScope(
+            context = fixture.scope.coroutineContext + StandardTestDispatcher(scheduler = inactiveScheduler),
+        )
+        val pending = fixture.root.start(scope = inactiveScope)
+        val latest = fixture.root.start(scope = fixture.scope)
+        try {
+            runCurrent()
+            assertEquals(
+                expected = NavigationNodeState.RESUMED,
+                actual = replacement.state,
+                message = "The superseded requester receives no dispatches",
+            )
+        } finally {
+            inactiveScheduler.runCurrent()
+        }
+
+        assertTrue(actual = pending.isCancelled)
+        assertTrue(actual = latest.isActive)
+        assertTrue(actual = gate.cancelled)
+        assertNull(actual = fixture.root.outgoingNode.value)
+        assertTrue(actual = outgoing.lifetime.isCancelled)
+        assertEquals(
+            expected = NavigationNodeState.NEW,
+            actual = outgoing.state,
+        )
+        assertEquals(
+            expected = listOf("beforePause"),
+            actual = outgoing.teardownCallbacks,
+        )
+    }
+
+    /** Interrupted teardown of an outgoing subtree must also release descendant state listeners. */
+    @Test
+    fun restartingDuringReversedReplacementCompletesDescendantRemoval() = runNavigationTest { fixture ->
+        val parent = fixture.push(label = "parent")
+        val child = fixture.child(
+            parent = parent,
+            label = "child",
+        ).first
+        val grandchild = fixture.child(
+            parent = child,
+            label = "grandchild",
+        ).first
+        val gate = DestroyGate()
+        child.beforePause = gate::awaitRelease
+        val destroyed = child.invokeOnAsync(
+            state = NavigationNodeState.NEW,
+            scope = fixture.scope,
+        ) {
+            it
+        }
+        val replacement = assertNotNull(
+            actual = fixture.root.reversedReplace(
+                node = parent,
+                config = "replacement",
+            ),
+        ).second
+        runCurrent()
+
+        assertTrue(actual = gate.entered.isCompleted)
+        assertFalse(actual = destroyed.isCompleted)
+        fixture.rootJob.cancel()
+        fixture.root.initializeNavigation(
+            configsRepo = NavigationConfigsRepo.InMemory(),
+            scope = fixture.scope,
+        )
+        runCurrent()
+
+        assertTrue(actual = gate.cancelled)
+        assertTrue(actual = destroyed.isCompleted)
+        assertSame(
+            expected = child,
+            actual = destroyed.await(),
+        )
+        assertEquals(
+            expected = listOf("beforePause"),
+            actual = child.teardownCallbacks,
+        )
+        listOf(parent, child, grandchild).forEach { removed ->
+            assertTrue(actual = removed.lifetime.isCancelled)
+            assertEquals(
+                expected = NavigationNodeState.NEW,
+                actual = removed.state,
+            )
+        }
+        assertEquals(
+            expected = NavigationNodeState.RESUMED,
+            actual = replacement.state,
+        )
+    }
+
+    /** Removal has committed before destruction starts, so a cancelled callback must release waiters. */
+    @Test
+    fun cancellingDestroyAfterStackRemovalReleasesTheNode() = runNavigationTest { fixture ->
+        val removed = fixture.push(label = "removed")
+        val gate = DestroyGate()
+        removed.beforeDestroy = gate::awaitRelease
+        val dropping = fixture.scope.async {
+            fixture.root.dropAndAwaitDestroy(node = removed)
+        }
+        runCurrent()
+
+        assertTrue(actual = gate.entered.isCompleted)
+        assertTrue(actual = fixture.root.stackFlow.value.isEmpty())
+        fixture.rootJob.cancel()
+        runCurrent()
+
+        assertTrue(actual = gate.cancelled)
+        assertTrue(actual = removed.lifetime.isCancelled)
+        assertTrue(actual = dropping.isCompleted && !dropping.isCancelled)
+        assertEquals(
+            expected = NavigationNodeState.NEW,
+            actual = removed.state,
+        )
+    }
+
+    /** A partially destroyed branch keeps its queued push without reviving a destroyed sibling. */
+    @Test
+    fun restartingDuringChildDestructionPreservesRemainingNodesAndCommands() = runNavigationTest { fixture ->
+        val parent = fixture.push(label = "parent")
+        val (destroyed, branch) = fixture.child(
+            parent = parent,
+            label = "destroyed",
+        )
+        val interrupted = fixture.push(
+            label = "interrupted",
+            chain = branch,
+        )
+        val gate = DestroyGate()
+        interrupted.beforeDestroy = gate::awaitRelease
+        fixture.root.drop(node = parent)
+        runCurrent()
+
+        assertTrue(actual = gate.entered.isCompleted)
+        assertTrue(actual = destroyed.lifetime.isCancelled)
+        val queued = assertNotNull(actual = branch.push(config = "queued"))
+        fixture.root.start(scope = fixture.scope)
+        runCurrent()
+
+        assertTrue(actual = gate.cancelled)
+        assertSame(
+            expected = branch,
+            actual = parent.subchains.single(),
+        )
+        assertEquals(
+            expected = listOf(interrupted, queued),
+            actual = branch.stackFlow.value,
+        )
+        assertEquals(
+            expected = NavigationNodeState.NEW,
+            actual = destroyed.state,
+        )
+        assertEquals(
+            expected = NavigationNodeState.RESUMED,
+            actual = queued.state,
+        )
     }
 
     @Test
