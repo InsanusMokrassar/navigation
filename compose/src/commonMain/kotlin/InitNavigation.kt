@@ -5,10 +5,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import dev.inmo.navigation.compose.ComposeNavigationFallback.Presentation
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationInitialization
 import dev.inmo.navigation.core.NavigationNode
@@ -16,7 +18,6 @@ import dev.inmo.navigation.core.NavigationNodeFactory
 import dev.inmo.navigation.core.initializeNavigation
 import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 
@@ -35,59 +36,43 @@ internal fun <Base> rememberNavigationRoot(nodesFactory: NavigationNodeFactory<B
     return rootChain
 }
 
-/** Signals that the initial fallback content was successfully applied by its first host. */
-private class DefaultNavigationMount<Base>(
-    val node: NavigationNode<out Base, Base>,
-    private val commit: () -> Unit,
-) {
-    val applied = CompletableDeferred<Unit>()
-
-    fun onApplied() {
-        commit()
-        applied.complete(Unit)
-    }
-}
-
-/** A renderer whose claim to the initial node has resolved. */
-private class NavigationRenderState<Base>(val fallback: DefaultNavigationMount<Base>?)
-
-/** Resolves the fallback slot before allowing any node in this stack to draw. */
+/** Keeps the initial content mounted until its node finishes pausing and is destroyed. */
 @Composable
 private fun <Base> DrawNavigationWithInitialContent(
     initialization: NavigationInitialization<Base>,
     defaultInitBlock: @Composable NavigationNode<out Base, Base>.() -> Unit,
 ) {
-    var renderState by remember(initialization) { mutableStateOf<NavigationRenderState<Base>?>(null) }
-    LaunchedEffect(initialization) {
-        initialization.presentPendingDefaultNode { node, commit ->
-            val initialMount = DefaultNavigationMount(
-                node = node,
-                commit = commit,
-            )
-            renderState = NavigationRenderState(fallback = initialMount)
-            initialMount.applied.await()
+    val initial = initialization.fallback
+    val source = initial?.first as? ComposeNavigationFallback<*>
+    if (source != null) {
+        val node = initial.second
+        var presentation by remember {
+            mutableStateOf<Presentation?>(value = null)
         }
-        if (renderState == null) {
-            renderState = NavigationRenderState(fallback = null)
+        LaunchedEffect(key1 = source) {
+            val attempt = source.acquire(run = initialization)
+            presentation = attempt
+            if (attempt is Presentation.Host) {
+                try {
+                    node.lifetime.join()
+                    presentation = Presentation.Applied
+                } finally {
+                    source.release(host = attempt)
+                }
+            }
         }
-    }
-    val state = renderState ?: return
-    state.fallback?.let { initialMount ->
-        val node = initialMount.node
-        LaunchedEffect(initialMount) {
-            // A pending push and an outgoing node can both be absent from the stack while live.
-            node.lifetime.join()
-            initialMount.onApplied()
-            renderState = NavigationRenderState(fallback = null)
-        }
-        if (node.lifetime.isActive) {
-            doWithNodeInLocalProvider(node) {
+
+        val attempt = presentation ?: return
+        if (attempt is Presentation.Host && initialization.isActive && node.lifetime.isActive) {
+            doWithNodeInLocalProvider(node = node) {
                 DrawInjectedNavigationNode(
                     node = node,
                     additionalCodeInNodeContext = defaultInitBlock,
                 )
             }
-            SideEffect(initialMount::onApplied)
+            SideEffect(key1 = attempt) {
+                source.applied(host = attempt)
+            }
         }
     }
     DrawStackNodes<Base>()
@@ -102,35 +87,45 @@ private fun <Base> InitNavigationContent(
     scope: CoroutineScope,
     dropRedundantChainsOnRestore: Boolean,
     rootChain: NavigationChain<Base>,
-    defaultNodeConfig: (() -> Base)? = null,
+    defaultNode: ComposeNavigationFallback<Base>? = null,
     defaultInitBlock: @Composable (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
     val owner = scope.coroutineContext[Job]
-    var initialization by remember(rootChain, owner) { mutableStateOf<NavigationInitialization<Base>?>(null) }
-    LaunchedEffect(rootChain, owner) {
+    var initialization by remember(
+        key1 = rootChain,
+        key2 = owner,
+    ) {
+        mutableStateOf<NavigationInitialization<Base>?>(value = null)
+    }
+    LaunchedEffect(
+        key1 = rootChain,
+        key2 = owner,
+    ) {
         val attached = rootChain.initializeNavigation(
             configsRepo = configsRepo,
             scope = scope,
             defaultStartChain = defaultStartChain,
-            defaultNodeConfig = defaultNodeConfig,
+            defaultNode = defaultNode,
             dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
         )
         initialization = attached
-        attached?.lifetime?.join()
+        attached?.awaitCompletion()
         initialization = null
     }
     val attached = initialization ?: return
-    val injected = InternalLocalComposeInjectedChainsAndNodesProvider.current
-    doWithComposeInjectedChainsAndNodesInLocalProvider(injected) {
-        doWithNodesFactoryInLocalProvider(nodesFactory) {
-            doWithChainInLocalProvider(rootChain) {
-                if (defaultInitBlock != null) {
-                    DrawNavigationWithInitialContent(
-                        initialization = attached,
-                        defaultInitBlock = defaultInitBlock,
-                    )
-                } else {
-                    DrawStackNodes<Base>()
+    key(attached) {
+        val injected = rememberComposeInjectedChainsAndNodes()
+        doWithComposeInjectedChainsAndNodesInLocalProvider(composeInjectedChainsAndNodes = injected) {
+            doWithNodesFactoryInLocalProvider(factory = nodesFactory) {
+                doWithChainInLocalProvider(chain = rootChain) {
+                    if (defaultInitBlock != null) {
+                        DrawNavigationWithInitialContent(
+                            initialization = attached,
+                            defaultInitBlock = defaultInitBlock,
+                        )
+                    } else {
+                        DrawStackNodes<Base>()
+                    }
                 }
             }
         }
@@ -194,6 +189,6 @@ fun <Base> initNavigation(
     scope = scope,
     dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
     rootChain = rootChain,
-    defaultNodeConfig = { rootNodeConfig },
+    defaultNode = ComposeNavigationFallback(config = rootNodeConfig),
     defaultInitBlock = defaultInitBlock,
 )

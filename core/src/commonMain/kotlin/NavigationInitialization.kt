@@ -5,201 +5,220 @@ import dev.inmo.navigation.core.repo.NavigationConfigsRepo
 import dev.inmo.navigation.core.repo.enableSavingHierarchy
 import dev.inmo.navigation.core.repo.prepareHierarchy
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
-/** The seeded hierarchy's pending default node, retained across owner changes until presented. */
-internal class NavigationInitializationSeed<Base>(defaultNode: NavigationNode<out Base, Base>?) {
-    val pendingDefaultNode = MutableStateFlow(defaultNode)
-    val defaultNodeMutex = Mutex()
+/** Read-only access to the current run. Only the owner or the chain can end it. */
+class NavigationInitialization<Base> internal constructor(
+    private val lifetime: Job,
+    private val initial: StateFlow<Pair<NavigationFallback<Base>, NavigationNode<out Base, Base>>?>,
+) {
+    /** Whether this run still owns the chain. */
+    val isActive: Boolean
+        get() = lifetime.isActive
+
+    /** The original fallback and its live node, absent for restored hierarchies or ended runs. */
+    val fallback: Pair<NavigationFallback<Base>, NavigationNode<out Base, Base>>?
+        get() = initial.value?.takeIf {
+            isActive && it.second.lifetime.isActive
+        }
+
+    /** Waits for navigation and saving to stop without granting cancellation rights. */
+    suspend fun awaitCompletion() {
+        lifetime.join()
+    }
 }
 
-/** A running initialization's worker and persistence scope. */
-class NavigationInitialization<Base> internal constructor(
-    /** Completes when the owner's work for the chain has ended. */
-    val lifetime: Job,
-    private val seed: NavigationInitializationSeed<Base>,
-) {
-    /**
-     * Presents the fallback node once for this hierarchy. Call [present]'s commit callback when the
-     * initial content has been applied. A caller that leaves before committing releases its turn.
-     */
-    suspend fun presentPendingDefaultNode(
-        present: suspend (node: NavigationNode<out Base, Base>, commit: () -> Unit) -> Unit,
-    ) {
-        seed.defaultNodeMutex.withLock {
-            val defaultNode = seed.pendingDefaultNode.value ?: return
-            present(defaultNode) {
-                seed.pendingDefaultNode.compareAndSet(defaultNode, null)
+/**
+ * Builds the entire starting graph before publishing it. The root is installed last, before
+ * starting the command consumer, so an early push cannot be overtaken by a later restore.
+ */
+private fun <Base> NavigationChain<Base>.restoreInitialHierarchy(
+    configsRepo: NavigationConfigsRepo<Base>,
+    scope: CoroutineScope,
+    defaultStartChain: ConfigHolder.Chain<Base>?,
+    defaultNode: NavigationFallback<Base>?,
+    dropRedundantChainsOnRestore: Boolean,
+): Boolean {
+    val holder = configsRepo.get() ?: defaultStartChain
+    val prepared = mutableMapOf<NavigationChain<Base>, MutableList<NavigationNode<out Base, Base>>>()
+    var rejected = false
+    val prepare: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>? = { config ->
+        val node = createNodeForPush(config = config)
+        if (node == null) {
+            rejected = true
+        } else {
+            prepared.getOrPut(key = this) {
+                mutableListOf()
+            }.add(node)
+        }
+        node
+    }
+
+    var published = false
+    try {
+        scope.coroutineContext.ensureActive()
+        val initial = when {
+            holder != null -> {
+                holder.prepareHierarchy(
+                    rootChain = this,
+                    dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
+                    push = prepare,
+                )
+                null
+            }
+            defaultNode != null -> prepare(this, defaultNode.config())?.let {
+                defaultNode to it
+            }
+            else -> null
+        }
+        if (rejected) return false
+        scope.coroutineContext.ensureActive()
+
+        prepared[this]?.let { roots ->
+            prepared.forEach { (chain, nodes) ->
+                if (chain !== this) chain.installRestoredNodes(nodes = nodes)
+            }
+            if (initial != null) {
+                fallback.value = initial
+                initial.second.lifetime.invokeOnCompletion {
+                    fallback.value = null
+                }
+            }
+            installRestoredNodes(nodes = roots)
+        }
+        published = true
+        return true
+    } finally {
+        if (!published) {
+            prepared.values.forEach { nodes ->
+                nodes.forEach { it.lifetime.cancel() }
             }
         }
     }
 }
 
-/** A live owner's binding and the result awaited by concurrent mounts. */
-internal class NavigationOwnerBinding<Base>(val owner: Job) {
-    val lifetime = SupervisorJob(owner)
-    val ready = CompletableDeferred<NavigationInitialization<Base>?>()
-}
-
-/** Tracks the current owner independently of a hierarchy already seeded on this chain. */
-internal class NavigationInitializationSlot<Base> {
-    val binding = MutableStateFlow<NavigationOwnerBinding<Base>?>(null)
-    val seed = MutableStateFlow<NavigationInitializationSeed<Base>?>(null)
-
-    /** Drops initialization state when the chain is permanently disposed. */
-    fun cancel() {
-        binding.value?.lifetime?.cancel()
-        seed.value = null
-    }
-}
-
-/** Builds a complete saved graph before admitting its pushes to any chain worker. */
-private fun <Base> NavigationChain<Base>.prepareNavigationSeed(
-    configsRepo: NavigationConfigsRepo<Base>,
-    scope: CoroutineScope,
-    defaultStartChain: ConfigHolder.Chain<Base>?,
-    defaultNodeConfig: (() -> Base)?,
-    dropRedundantChainsOnRestore: Boolean,
-): NavigationInitializationSeed<Base>? {
-    val holder = configsRepo.get() ?: defaultStartChain
-    val pushes = mutableListOf<Pair<NavigationChain<Base>, NavigationNode<out Base, Base>>>()
-    val preparePush: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>? = { config ->
-        createNodeForPush(config)?.also {
-            pushes.add(this to it)
-        }
-    }
-    val defaultNode = try {
-        scope.coroutineContext.ensureActive()
-        val node = if (holder == null) {
-            defaultNodeConfig?.let { preparePush(this, it()) }
-        } else {
-            if (!holder.prepareHierarchy(this, dropRedundantChainsOnRestore, preparePush)) return null
-            null
-        }
-        scope.coroutineContext.ensureActive()
-        node
-    } catch (failure: Throwable) {
-        pushes.forEach { (_, node) -> node.lifetime.cancel() }
-        throw failure
-    }
-
-    pushes.forEach { (chain, node) -> chain.enqueuePush(node) }
-    return NavigationInitializationSeed(defaultNode)
-}
-
-/** Starts the first live binding or reuses the one with the same exact owner Job. */
+/** Starts one managed run, reusing an existing run only for the very same live owner. */
 private suspend fun <Base> NavigationChain<Base>.bindNavigation(
     configsRepo: NavigationConfigsRepo<Base>,
     scope: CoroutineScope,
     defaultStartChain: ConfigHolder.Chain<Base>?,
-    defaultNodeConfig: (() -> Base)?,
+    defaultNode: NavigationFallback<Base>?,
     dropRedundantChainsOnRestore: Boolean,
 ): NavigationOwnerBinding<Base>? {
     val owner = scope.coroutineContext[Job] ?: lifetime
     while (owner.isActive && lifetime.isActive) {
         currentCoroutineContext().ensureActive()
-        val previous = initialization.binding.value
+        val previous = binding.value
         if (previous != null) {
-            if (previous.owner.isActive && previous.lifetime.isActive) {
-                check(previous.owner === owner) { "Navigation chain already has a live initialization owner" }
+            if (previous.managed && previous.owner.isActive && previous.lifetime.isActive) {
+                check(previous.owner === owner) {
+                    "Navigation chain already has a live initialization owner"
+                }
                 return previous
             }
+            previous.lifetime.cancel()
             previous.lifetime.join()
-            initialization.binding.compareAndSet(previous, null)
+            binding.compareAndSet(
+                expect = previous,
+                update = null,
+            )
             continue
         }
 
-        val binding = NavigationOwnerBinding<Base>(owner)
-        if (!initialization.binding.compareAndSet(null, binding)) {
-            binding.lifetime.cancel()
-            continue
-        }
+        val run = NavigationOwnerBinding<Base>(
+            owner = owner,
+            managed = true,
+        )
+        val installed = installBinding(
+            expected = null,
+            binding = run,
+        )
+        if (!installed) continue
 
-        val chainDisposal = lifetime.invokeOnCompletion { binding.lifetime.cancel() }
-        binding.lifetime.invokeOnCompletion {
-            chainDisposal.dispose()
-            initialization.binding.compareAndSet(binding, null)
-            binding.ready.complete(null)
-        }
-        val navigationScope = CoroutineScope(scope.coroutineContext + binding.lifetime)
+        val navigationScope = CoroutineScope(context = scope.coroutineContext + run.lifetime)
         navigationScope.launch {
             try {
                 navigationScope.coroutineContext.ensureActive()
-
-                val seed = initialization.seed.value ?: prepareNavigationSeed(
-                    configsRepo = configsRepo,
-                    scope = navigationScope,
-                    defaultStartChain = defaultStartChain,
-                    defaultNodeConfig = defaultNodeConfig,
-                    dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
-                )?.also { initialization.seed.value = it }
-                if (seed == null || !lifetime.isActive) {
-                    initialization.seed.compareAndSet(seed, null)
-                    binding.ready.complete(null)
-                    binding.lifetime.cancel()
+                if (!initialized) {
+                    initialized = restoreInitialHierarchy(
+                        configsRepo = configsRepo,
+                        scope = navigationScope,
+                        defaultStartChain = defaultStartChain,
+                        defaultNode = defaultNode,
+                        dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
+                    )
+                }
+                if (!initialized || !lifetime.isActive) {
+                    run.ready.complete(value = null)
+                    run.lifetime.cancel()
                     return@launch
                 }
 
                 navigationScope.coroutineContext.ensureActive()
-                configsRepo.enableSavingHierarchy(this@bindNavigation, navigationScope)
-                start(navigationScope)
-                binding.ready.complete(NavigationInitialization(binding.lifetime, seed))
+                configsRepo.enableSavingHierarchy(
+                    listeningChain = this@bindNavigation,
+                    scope = navigationScope,
+                )
+                startWorker(scope = navigationScope)
+                run.ready.complete(
+                    value = NavigationInitialization(
+                        lifetime = run.lifetime,
+                        initial = fallback,
+                    ),
+                )
             } catch (failure: Throwable) {
-                binding.lifetime.cancel()
+                run.lifetime.cancel()
                 if (owner.isActive && lifetime.isActive) {
-                    binding.ready.completeExceptionally(failure)
+                    run.ready.completeExceptionally(exception = failure)
                 } else {
-                    binding.ready.complete(null)
+                    run.ready.complete(value = null)
                 }
             }
         }
-        return binding
+        return run
     }
     return null
 }
 
 /**
- * Initializes a chain for the [scope]'s Job and waits for its worker and saver to be started.
- * Calls with the same live chain and Job reuse the first initialization. Cancelling the owner
- * ends the binding. The next owner resumes the same hierarchy with a new worker and saver.
+ * Restores a hierarchy once and starts navigation and saving under the owner's Job.
+ * Concurrent hosts sharing the same chain and Job wait for the same initialization.
+ * After cancellation a new owner resumes the existing hierarchy and pending commands.
  *
- * @param configsRepo Source for the initial hierarchy and destination for saves for this owner.
- * @param scope Scope whose Job owns navigation work. For a scope without a Job, the chain owns the work.
- * @param defaultStartChain Hierarchy used when the repository has no saved state.
- * @param defaultNodeConfig Fallback config used when there is neither a saved nor a default chain.
+ * @param configsRepo Source for the initial hierarchy and destination for this owner's saves.
+ * @param scope Owner of navigation work. With no Job, the chain owns the work.
+ * @param defaultStartChain Hierarchy used when no saved hierarchy exists.
+ * @param defaultNode Source of a node when neither saved nor default hierarchy exists.
  * @param dropRedundantChainsOnRestore Whether to drop redundant branches during restoration.
- * @return The live binding, or null when the chain or owner has ended or restoration yields no root.
+ * @return The current run, or null when the owner ended or a node could not be created.
  * @throws IllegalStateException if a different live Job already owns this chain.
  */
 suspend fun <Base> NavigationChain<Base>.initializeNavigation(
     configsRepo: NavigationConfigsRepo<Base>,
     scope: CoroutineScope,
     defaultStartChain: ConfigHolder.Chain<Base>? = null,
-    defaultNodeConfig: (() -> Base)? = null,
+    defaultNode: NavigationFallback<Base>? = null,
     dropRedundantChainsOnRestore: Boolean = false,
 ): NavigationInitialization<Base>? {
-    val binding = bindNavigation(
+    val run = bindNavigation(
         configsRepo = configsRepo,
         scope = scope,
         defaultStartChain = defaultStartChain,
-        defaultNodeConfig = defaultNodeConfig,
+        defaultNode = defaultNode,
         dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
     ) ?: return null
     return try {
-        binding.ready.await()
+        run.ready.await()?.takeIf { it.isActive }
     } catch (failure: CancellationException) {
         currentCoroutineContext().ensureActive()
-        if (binding.owner.isActive && lifetime.isActive) throw failure
+        if (run.owner.isActive && lifetime.isActive) throw failure
         null
     }
 }
@@ -212,23 +231,25 @@ internal fun <Base> NavigationChain<Base>.launchNavigation(
     startChain: ConfigHolder.Chain<Base>,
     dropRedundantChainsOnRestore: Boolean,
 ): Job {
-    val controller = SupervisorJob(scope.coroutineContext[Job] ?: lifetime)
-    return CoroutineScope(scope.coroutineContext + controller).launch {
-        val binding = bindNavigation(
+    val controller = SupervisorJob(parent = scope.coroutineContext[Job] ?: lifetime)
+    return CoroutineScope(context = scope.coroutineContext + controller).launch {
+        val run = bindNavigation(
             configsRepo = configsRepo,
             scope = scope,
             defaultStartChain = startChain,
-            defaultNodeConfig = null,
+            defaultNode = null,
             dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
         ) ?: return@launch
         try {
-            binding.ready.await()
-            binding.lifetime.join()
-            if (binding.lifetime.isCancelled) cancel()
+            run.ready.await()
+            run.lifetime.join()
+            if (run.lifetime.isCancelled) cancel()
         } finally {
-            binding.lifetime.cancel()
+            run.lifetime.cancel()
         }
     }.also { job ->
-        job.invokeOnCompletion { controller.cancel() }
+        job.invokeOnCompletion {
+            controller.cancel()
+        }
     }
 }

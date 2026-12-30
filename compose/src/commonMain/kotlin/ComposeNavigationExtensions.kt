@@ -22,8 +22,12 @@ private class DrawingChildren(private val parent: DrawingChildren?) {
 
 private val LocalDrawingChildren = compositionLocalOf<DrawingChildren?> { null }
 
+/** Tracks a drawer for exactly as long as its content is composed, including outgoing animations. */
 @Composable
-internal fun <Base> DrawNode(node: NavigationNode<out Base, Base>, drawSubchains: Boolean = true): Boolean {
+internal fun <Base> DrawNode(
+    node: NavigationNode<out Base, Base>,
+    drawSubchains: Boolean = true,
+): Boolean {
     val parentDrawingChildren = LocalDrawingChildren.current
     val drawingChildren = remember(parentDrawingChildren, node) { DrawingChildren(parentDrawingChildren) }
     val requestedDrawer = if (node is ComposeNode) node.drawerState.collectAsState().value else null
@@ -42,8 +46,14 @@ internal fun <Base> DrawNode(node: NavigationNode<out Base, Base>, drawSubchains
         }
     }
     CompositionLocalProvider(LocalDrawingChildren provides drawingChildren) {
-        if (node is ComposeNode) {
-            drawer?.invoke()
+        if (node is ComposeNode && drawer != null) {
+            DisposableEffect(key1 = node) {
+                node.attachDrawer()
+                onDispose {
+                    node.detachDrawer()
+                }
+            }
+            drawer()
         } else if (drawing) {
             SubchainsHandling<Base>()
         }
@@ -58,7 +68,7 @@ internal fun <Base> DrawStackNodes() {
     val chain = getChainFromLocalProvider<Base>() ?: return
     val stack = chain.stackFlow.collectAsState()
     val latestNode = stack.value.lastOrNull()
-    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    val provider = rememberComposeInjectedChainsAndNodes()
     var retainedNodes by remember(chain) { mutableStateOf(emptyList<NavigationNode<out Base, Base>>()) }
     val drawingNodes = mutableListOf<NavigationNode<out Base, Base>>()
     // Reversed replacement removes the old entry before awaiting its pause animation.
@@ -86,7 +96,7 @@ internal fun <Base> SubchainsHandling(filter: (NavigationChain<Base>) -> Boolean
     val rawSubchains = subchainsState.value
     val filteredSubchains = rawSubchains.filter(filter)
 
-    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    val provider = rememberComposeInjectedChainsAndNodes()
     filteredSubchains.forEach {
         if (provider.chains.contains(it) == false) {
             doWithChainInLocalProvider(it) {
@@ -127,7 +137,8 @@ internal fun <Base> DrawChain(
 }
 
 /**
- * Calling [getNodeFromLocalProvider] and creates [SubChain] on it with passing [onDismiss] and [beforeNodes]
+ * Creates one branch on the current parent. A child inherits its parent’s factory, so a
+ * replacement factory from the rendering composition cannot create an extra child.
  */
 @Composable
 fun <Base> InjectNavigationChain(
@@ -136,15 +147,21 @@ fun <Base> InjectNavigationChain(
     beforeNodes: @Composable NavigationChain<Base>.() -> Unit
 ) {
     val rootNode = getNodeFromLocalProvider<Base>()
-    val factory = getNodesFactoryFromLocalProvider<Base>()
-    val chain = remember(rootNode, factory) {
-        if (rootNode == null) {
-            NavigationChain<Base>(parentNode = null, nodeFactory = factory, id = id)
-        } else {
+    val chain = if (rootNode == null) {
+        val factory = getNodesFactoryFromLocalProvider<Base>()
+        remember(key1 = factory) {
+            NavigationChain(
+                parentNode = null,
+                nodeFactory = factory,
+                id = id,
+            )
+        }
+    } else {
+        remember(key1 = rootNode) {
             rootNode.createEmptySubChain(id = id)
         }
     }
-    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    val provider = rememberComposeInjectedChainsAndNodes()
     remember(chain) { provider.chains.add(chain) }
     DisposableEffect(provider, chain) {
         onDispose {
@@ -203,7 +220,7 @@ internal fun <Base> DrawInjectedNavigationNode(
     onDismiss: (suspend NavigationNode<*, Base>.() -> Unit)? = null,
     additionalCodeInNodeContext: @Composable (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
-    val provider = InternalLocalComposeInjectedChainsAndNodesProvider.current
+    val provider = rememberComposeInjectedChainsAndNodes()
     remember(provider, node) { provider.nodes.add(node) }
     DisposableEffect(provider, node) {
         onDispose {
@@ -225,12 +242,18 @@ internal fun <Base> PushAndDrawNodeInStack(
     additionalCodeInNodeContext: @Composable() (NavigationNode<out Base, Base>.() -> Unit)? = null,
 ) {
     val chain = getChainFromLocalProvider<Base>() ?: return
-    val node: MutableState<NavigationNode<out Base, Base>?> = remember { mutableStateOf(null) }
-    LaunchedEffect(config) {
+    val node = remember(key1 = chain) {
+        mutableStateOf<NavigationNode<out Base, Base>?>(value = null)
+    }
+    // Queue the child in the same apply pass that commits the host's initial content.
+    SideEffect(
+        key1 = chain,
+        key2 = config,
+    ) {
         val currentValue = node.value
-        node.value = chain.push(config)
+        node.value = chain.push(config = config)
         if (currentValue != null) {
-            chain.drop(currentValue)
+            chain.drop(node = currentValue)
         }
     }
     node.value?.let {

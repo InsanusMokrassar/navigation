@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
 import dev.inmo.navigation.core.NavigationChain
 import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.NavigationNodeFactory
@@ -42,11 +43,18 @@ fun <Base> doWithNodesFactoryInLocalProvider(factory: NavigationNodeFactory<Base
     CompositionLocalProvider(LocalNavigationNodeFactory<Base>() provides factory, block)
 }
 
-
-
-internal val InternalLocalComposeInjectedChainsAndNodesProvider: ProvidableCompositionLocal<ComposeInjectedChainsAndNodes> = compositionLocalOf {
-    ComposeInjectedChainsAndNodes()
+/** Each host owns its exclusions, even while another composition is drawing the same root. */
+private val InternalLocalComposeInjectedChainsAndNodesProvider = compositionLocalOf<ComposeInjectedChainsAndNodes?> {
+    null
 }
+
+/** Inherit an explicit registration scope or create one for this composition. */
+@Composable
+internal fun rememberComposeInjectedChainsAndNodes(): ComposeInjectedChainsAndNodes =
+    InternalLocalComposeInjectedChainsAndNodesProvider.current ?: remember {
+        ComposeInjectedChainsAndNodes()
+    }
+
 @Composable
 internal fun doWithComposeInjectedChainsAndNodesInLocalProvider(
     composeInjectedChainsAndNodes: ComposeInjectedChainsAndNodes,

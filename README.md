@@ -26,15 +26,25 @@ There are several types of artifacts:
 
 ## Compose hosts
 
-Both Compose `initNavigation` overloads restore the chain once and keep its worker and saver under
-the supplied scope's `Job`. Pass the same root and an owner scope that outlives the composition to
-keep navigation running across renderer replacements. Cancelling the owner stops its worker and
-saver. A new owner can use the existing hierarchy after the previous owner stops. Dispose a supplied
-root when it is permanently retired. A scope without a `Job` keeps the binding on the chain's own
-lifetime.
+Both Compose `initNavigation` overloads restore the hierarchy before processing queued pushes.
+If the application already queued its own hierarchy, supply an empty `ConfigHolder.Chain(null)`
+to avoid restoring it twice.
 
-The root-config overload mounts `defaultInitBlock` in the fallback node's context if there is no
-saved hierarchy. Later mounts draw the resulting hierarchy with the normal stack drawer.
+For multiple hosts, pass the same `rootChain` and a shared session scope that outlives each host.
+One worker and saver run under that scope's `Job`. A different live owner is rejected. Cancelling
+the owner stops both tasks. The next owner resumes the same hierarchy and pending commands.
+Calling `start()` during a managed run returns a job that only waits for the run to end.
+A scope without a `Job` uses the chain's lifetime.
+
+Compose disposes a root it creates when its host leaves. Dispose a supplied root when the session
+ends. With `rootNodeConfig` and no saved hierarchy, the first host to apply the initial frame
+runs `defaultInitBlock` in the fallback node's context. Later hosts draw the resulting hierarchy.
+
+## JavaScript hosts
+
+Cancelling any job returned by the core JS `initNavigation` stops the shared worker and saver
+for that root and owner. A root created by the library is disposed when its job ends. A supplied
+root can be restarted.
 
 ## Android Fragment hosts
 

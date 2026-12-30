@@ -17,7 +17,16 @@ class NavigationChain<Base>(
     val id: NavigationChainId? = null
 ) {
     internal val lifetime: Job = SupervisorJob(parentNode?.lifetime)
-    internal val initialization = NavigationInitializationSlot<Base>()
+
+    /** The sole owner of this chain's worker, installed before either startup path dispatches. */
+    internal val binding = MutableStateFlow<NavigationOwnerBinding<Base>?>(value = null)
+
+    /** Remains true across worker restarts once the initial hierarchy has been installed. */
+    internal var initialized = false
+
+    /** The original fallback provider and node, cleared when that node is destroyed. */
+    internal val fallback = MutableStateFlow<Pair<NavigationFallback<Base>, NavigationNode<out Base, Base>>?>(value = null)
+
     private val log by lazy {
         TagLogger(toString())
     }
@@ -31,13 +40,28 @@ class NavigationChain<Base>(
     internal val stack
         get() = stackFlow.value
 
+    /** Commands stay in this FIFO until a worker holds the mutation lock and can run them. */
+    private val nodesChangesChannel = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
+
+    /** Only the wakeup can be lost when a suspended receiver is cancelled. */
+    private val changesAvailable = Channel<Unit>(capacity = Channel.CONFLATED)
+    private val nodesChangesMutex = Mutex()
+    private var isDestroyingSubtree = false
+
+    /** Signals the worker after publishing a command. Returns false if the queue is closed. */
+    private fun enqueueChange(change: suspend () -> Unit): Boolean {
+        if (nodesChangesChannel.trySend(element = change).isFailure) return false
+        changesAvailable.trySend(element = Unit)
+        return true
+    }
+
     private fun actualizeStackStates() {
         val parentState = parentNodeState.also {
             log.d {
                 "Chain state (parent $parentNode) now is $it"
             }
         }
-        nodesChangesChannel.trySend {
+        enqueueChange {
             log.d { "Start actualization of stack $stack" }
             runCatchingLogging(logger = log) {
                 stack.forEachIndexed { i, node ->
@@ -60,16 +84,17 @@ class NavigationChain<Base>(
         }
     }
 
-    private val nodesChangesChannel: Channel<suspend () -> Unit> = Channel(Channel.UNLIMITED)
-    private val nodesChangesMutex = Mutex()
-    private var nodesChangesJobMutex = Mutex()
-    private var nodesChangesJob: Job? = null
-    private var isDestroyingSubtree = false
+    /** Releases the current binding and its fallback on permanent disposal. */
+    private fun cancelBinding() {
+        binding.value?.lifetime?.cancel()
+        fallback.value = null
+    }
 
     init {
         lifetime.invokeOnCompletion {
-            initialization.cancel()
+            cancelBinding()
             nodesChangesChannel.cancel()
+            changesAvailable.cancel()
         }
     }
 
@@ -78,11 +103,12 @@ class NavigationChain<Base>(
      * nodes whose pushes are still queued. This is idempotent and does not run UI lifecycle callbacks
      * or wait for animations. Use it when the owner is destroyed, after saving any required state.
      *
-     * For a resumable stop, cancel the job returned by [start] instead. A disposed chain cannot restart.
+     * For a resumable stop, cancel the standalone [start] job or the initialization owner's
+     * job. A disposed chain cannot restart.
      */
     fun dispose() {
         lifetime.cancel()
-        initialization.cancel()
+        cancelBinding()
     }
 
     private suspend fun destroySubtree() {
@@ -108,9 +134,17 @@ class NavigationChain<Base>(
         }
     }
 
+    /** Publishes the prepared stack before the first worker can consume queued user commands. */
+    internal fun installRestoredNodes(nodes: List<NavigationNode<out Base, Base>>) {
+        nodes.forEach { node ->
+            nodesIds[node.id] = node
+        }
+        _stackFlow.value += nodes
+    }
+
     /** Publishes a node that has already been created for this chain. */
-    internal fun enqueuePush(newNode: NavigationNode<out Base, Base>) {
-        nodesChangesChannel.trySend {
+    private fun enqueuePush(newNode: NavigationNode<out Base, Base>) {
+        enqueueChange {
             log.d { "Adding node $newNode with config ${newNode.config}" }
             nodesIds[newNode.id] = newNode
             _stackFlow.value += newNode
@@ -133,7 +167,7 @@ class NavigationChain<Base>(
             return null
         }
 
-        nodesChangesChannel.trySend {
+        enqueueChange {
             removeNode(node)
             if (stack.isEmpty()) {
                 detachFromParent()
@@ -184,8 +218,8 @@ class NavigationChain<Base>(
 
         val newNode = nodeFactory.createNode(this, config) ?: return null
 
-        nodesChangesChannel.trySend {
-            val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return@trySend
+        enqueueChange {
+            val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return@enqueueChange
             node.changeState(minOf(node.state, NavigationNodeState.STARTED))
             node.subchains.forEach { it.destroySubtree() }
             node.changeState(NavigationNodeState.NEW)
@@ -207,8 +241,8 @@ class NavigationChain<Base>(
         val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return null
         val newNode = nodeFactory.createNode(this, config) ?: return null
 
-        nodesChangesChannel.trySend {
-            val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return@trySend
+        enqueueChange {
+            val i = stack.indexOfFirst { it === node }.takeIf { it > -1 } ?: return@enqueueChange
             _stackFlow.value = stack.withReplacedAt(i) { newNode }
             nodesIds.remove(node.id)
             nodesIds[newNode.id] = newNode
@@ -241,39 +275,52 @@ class NavigationChain<Base>(
 
     internal fun clearAndDetach(): Boolean = enqueueClear(detachEmptyChain = true)
 
-    private fun enqueueClear(detachEmptyChain: Boolean): Boolean = nodesChangesChannel.trySend {
+    private fun enqueueClear(detachEmptyChain: Boolean): Boolean = enqueueChange {
         // Take the snapshot in the worker so earlier queued pushes are included.
         val nodes = stack.asReversed()
         nodes.forEach { removeNode(it) }
         if (nodes.isNotEmpty() || detachEmptyChain) {
             detachFromParent()
         }
-    }.isSuccess
+    }
 
     /** Returns whether removal from the parent was accepted; teardown completes asynchronously. */
     fun dropItself(): Boolean {
         return parentNode ?.removeSubChain(this) == true
     }
 
-    fun start(scope: CoroutineScope): Job {
-        check(lifetime.isActive) { "Cannot start a disposed navigation chain" }
-        val subscope = scope.LinkedSupervisorScope()
-        val lifetimeHandle = lifetime.invokeOnCompletion { subscope.cancel() }
-        subscope.coroutineContext.job.invokeOnCompletion { lifetimeHandle.dispose() }
+    /** Takes a command only when it can start immediately. In-progress callbacks remain cancellable. */
+    private suspend fun drainChanges() {
+        while (true) {
+            try {
+                nodesChangesMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    val change = nodesChangesChannel.tryReceive().getOrNull() ?: return
+                    if (!isDestroyingSubtree) change()
+                }
+            } catch (failure: Throwable) {
+                // A callback may throw CancellationException without cancelling this worker.
+                currentCoroutineContext().ensureActive()
+                log.e(failure) {
+                    "Unable to apply navigation chain update"
+                }
+            }
+        }
+    }
 
+    /** Starts subscriptions and a single consumer in the admitted binding's own scope. */
+    internal fun startWorker(scope: CoroutineScope) {
         log.d { "Starting chain" }
 
         parentNode ?.run {
-            stateFlow.subscribeLoggingDropExceptions(scope = subscope) {
+            stateFlow.subscribeLoggingDropExceptions(scope = scope) {
                 log.d { "Start update of state due to parent state update to $it" }
                 actualizeStackStates()
             }
         }
 
-        parentNode ?.subchainsFlow ?.dropWhile { this in it } ?.subscribeLoggingDropExceptions(scope = subscope) {
-            log.d { "Cancelling subscope" }
-            subscope.cancel()
-            log.d { "Cancelled subscope" }
+        parentNode ?.subchainsFlow ?.dropWhile { this in it } ?.subscribeLoggingDropExceptions(scope = scope) {
+            scope.cancel()
         }
 
         val nodeToJob = mutableMapOf<NavigationNodeId, Job>()
@@ -283,7 +330,7 @@ class NavigationChain<Base>(
             .filter {
                 !it.isEmpty()
             }
-            .subscribeLoggingDropExceptions(scope = subscope) {
+            .subscribeLoggingDropExceptions(scope = scope) {
                 actualizeStackStates()
                 nodeToJobMutex.withLock {
                     it.removed.forEach { (_, it) ->
@@ -291,37 +338,87 @@ class NavigationChain<Base>(
                     }
                     it.replaced.forEach { (old, new) ->
                         nodeToJob.remove(new.value.id) ?.cancel()
-                        nodeToJob[new.value.id] = new.value.start(subscope)
+                        nodeToJob[new.value.id] = new.value.start(scope = scope)
                         nodeToJob.remove(old.value.id) ?.cancel()
                     }
                     it.added.forEach { (_, it) ->
                         nodeToJob.remove(it.id) ?.cancel()
-                        nodeToJob[it.id] = it.start(subscope)
+                        nodeToJob[it.id] = it.start(scope = scope)
                     }
                 }
             }
 
-        subscope.launchLoggingDropExceptions {
-            nodesChangesJobMutex.withLock {
-                nodesChangesJob ?.cancel()
-                nodesChangesJob = subscope.launch {
-                    for (lambda in nodesChangesChannel) {
-                        try {
-                            nodesChangesMutex.withLock {
-                                if (!isDestroyingSubtree) lambda()
-                            }
-                        } catch (failure: Throwable) {
-                            // A callback may throw CancellationException without cancelling this worker.
-                            // Only an actual job cancellation should stop later commands.
-                            currentCoroutineContext().ensureActive()
-                            log.e(failure) { "Unable to apply navigation chain update" }
+        scope.launch {
+            while (isActive) {
+                // A previous owner may have consumed a wakeup just before being cancelled.
+                drainChanges()
+                changesAvailable.receive()
+            }
+        }.invokeOnCompletion {
+            scope.cancel()
+        }
+    }
+
+    /** Starts only if the slot still matches the completed run or empty slot we observed. */
+    private fun tryStartStandalone(
+        scope: CoroutineScope,
+        previous: NavigationOwnerBinding<Base>?,
+    ): Job? {
+        val run = NavigationOwnerBinding<Base>(
+            owner = scope.coroutineContext[Job] ?: lifetime,
+            managed = false,
+        )
+        val installed = installBinding(
+            expected = previous,
+            binding = run,
+        )
+        if (!installed) return null
+
+        startWorker(scope = CoroutineScope(context = scope.coroutineContext + run.lifetime))
+        return run.lifetime
+    }
+
+    /**
+     * Starts a standalone worker, replacing an earlier standalone run after it stops.
+     * Cancelling the returned job stops that worker while keeping the hierarchy restartable.
+     * When [initializeNavigation] owns this chain, the returned job only waits for that run.
+     * Cancelling the observer leaves navigation and saving active.
+     *
+     * @throws IllegalStateException if this chain has been disposed.
+     */
+    fun start(scope: CoroutineScope): Job {
+        check(lifetime.isActive) {
+            "Cannot start a disposed navigation chain"
+        }
+        while (scope.isActive) {
+            val previous = binding.value
+            if (previous != null && !previous.lifetime.isCompleted) {
+                if (previous.managed) {
+                    return scope.launch {
+                        previous.lifetime.join()
+                    }
+                }
+                previous.lifetime.cancel()
+                if (!previous.lifetime.isCompleted) {
+                    // Leave the old run registered until all its subscriptions have stopped.
+                    return scope.launch {
+                        previous.lifetime.join()
+                        if (lifetime.isActive) {
+                            tryStartStandalone(
+                                scope = this,
+                                previous = null,
+                            )
                         }
                     }
                 }
             }
-        }
 
-        return subscope.coroutineContext.job
+            return tryStartStandalone(
+                scope = scope,
+                previous = previous,
+            ) ?: continue
+        }
+        return Job(parent = scope.coroutineContext[Job])
     }
 
     override fun toString(): String {

@@ -19,6 +19,8 @@ import dev.inmo.navigation.core.NavigationNodeFactory
 import dev.inmo.navigation.core.NavigationNodeState
 import dev.inmo.navigation.core.repo.ConfigHolder
 import dev.inmo.navigation.core.repo.NavigationConfigsRepo
+import dev.inmo.navigation.core.repo.storeHierarchy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -49,21 +51,36 @@ class ComposePauseAnimationTests {
         chain: NavigationChain<String>,
         private val animatePause: Boolean,
     ) : ComposeNode<String, String>(config, chain) {
-        var composed = false
+        /** Counts live drawers independently of how many times this node has ever mounted. */
+        var activeCompositions = 0
             private set
+        /** A node remains composed when one of two hosts leaves. */
+        val composed: Boolean
+            get() = activeCompositions > 0
         var compositionCount = 0
             private set
         var animationCompleted = false
             private set
 
+        /** Optional application work whose lifetime is independent of the drawing composition. */
+        var beforePause: (suspend () -> Unit)? = null
+
+        override suspend fun onBeforePause() {
+            super.onBeforePause()
+            beforePause?.invoke()
+        }
+
         override suspend fun useBeforePauseWait(): Boolean = animatePause
 
+        /** Tracks each host and completes its pause animation after 100 ms of virtual time. */
         @Composable
         override fun onDraw() {
             DisposableEffect(Unit) {
-                composed = true
+                activeCompositions++
                 compositionCount++
-                onDispose { composed = false }
+                onDispose {
+                    activeCompositions--
+                }
             }
             val pauseJob = beforePauseWaitJobState.collectAsState().value
             if (pauseJob != null) {
@@ -121,7 +138,17 @@ class ComposePauseAnimationTests {
         init {
             scope.launch { recomposer.runRecomposeAndApplyChanges() }
             if (content == null) chain.start(scope)
+            mountHost()
+        }
 
+        /** Removes all renderer effects while leaving the shared root and owner alive. */
+        fun detachHost() {
+            composition.setContent {
+            }
+        }
+
+        /** Attaches a fresh renderer to the same graph. */
+        fun mountHost() {
             composition.setContent {
                 if (content == null) {
                     doWithChainInLocalProvider(chain) {
@@ -189,6 +216,17 @@ class ComposePauseAnimationTests {
             snapshot = holder
         }
     }
+
+    /** Seeds a repository with a single restorable root. */
+    private fun savedRoot(config: String) = RecordingConfigsRepo(
+        initial = ConfigHolder.Chain(
+            firstNodeConfig = ConfigHolder.Node(
+                config = config,
+                subnode = null,
+                subchains = emptyList(),
+            ),
+        ),
+    )
 
     /** Parks the idle receiver's dispatch while allowing new work on the same owner dispatcher. */
     private class ReceiverGate : CoroutineDispatcher() {
@@ -425,6 +463,355 @@ class ComposePauseAnimationTests {
         }
     }
 
+    /** A push in the first committed frame follows the restored stack, even before the worker runs. */
+    @Test
+    fun initNavigationRestoresHomeBeforeFirstFramePush() = runTest {
+        val gate = ReceiverGate()
+        val owner = CoroutineScope(context = SupervisorJob() + gate)
+        val repo = savedRoot(config = "home")
+        var pushed: NavigationNode<out String, String>? = null
+        var branch: NavigationChain<String>? = null
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+            runOwner = gate.scheduler::runCurrent,
+        ) { chain, factory ->
+            initNavigation(
+                defaultStartChain = ConfigHolder.Chain(firstNodeConfig = null),
+                configsRepo = repo,
+                nodesFactory = factory,
+                scope = owner,
+                rootChain = chain,
+            )
+            SideEffect {
+                if (pushed == null) {
+                    pushed = chain.push(config = "detail")
+                    branch = pushed?.createSubChain(config = "child")?.second
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "Both the restored home and the pushed detail must arrive") {
+                navigation.chain.stackFlow.value.size >= 2
+            }
+            gate.scheduler.runCurrent()
+            assertSame(
+                expected = pushed,
+                actual = navigation.chain.stackFlow.value.last(),
+            )
+            assertSame(
+                expected = branch,
+                actual = navigation.chain.stackFlow.value.last().subchains.single(),
+            )
+            assertEquals(
+                expected = "child",
+                actual = branch?.stackFlow?.value?.single()?.config,
+            )
+            assertEquals(
+                expected = listOf("home", "detail"),
+                actual = navigation.chain.stackFlow.value.map {
+                    it.config
+                },
+            )
+            assertEquals(
+                expected = navigation.chain.storeHierarchy(),
+                actual = repo.snapshot,
+            )
+        } finally {
+            navigation.close()
+            owner.cancel()
+            gate.release()
+        }
+    }
+
+    /** Cancelling the UI on either side of the first applied frame must create exactly one Home. */
+    @Test
+    fun replacingTheHostAroundTheFirstFrameKeepsOneInjectedHome() = runTest {
+        val repo = RecordingConfigsRepo()
+        lateinit var navigation: NavigationComposition
+        var applied = 0
+        var detached = false
+        var branch: NavigationChain<String>? = null
+        navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+        ) { chain, factory ->
+            initNavigation(
+                rootNodeConfig = "empty",
+                configsRepo = repo,
+                nodesFactory = factory,
+                scope = backgroundScope,
+                rootChain = chain,
+            ) {
+                // This effect runs after apply but before any effect launched by the injected child.
+                LaunchedEffect(key1 = Unit) {
+                    navigation.detachHost()
+                    detached = true
+                }
+                InjectNavigationChain<String> {
+                    InjectNavigationNode(config = "home")
+                    SideEffect {
+                        branch = this
+                        applied++
+                    }
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "The root must be ready before applying the initial content") {
+                navigation.chain.stackFlow.value.isNotEmpty()
+            }
+            val root = navigation.chain.stackFlow.value.single()
+            assertEquals(
+                expected = 0,
+                actual = applied,
+            )
+            navigation.detachHost()
+            runCurrent()
+            navigation.mountHost()
+            navigation.awaitFrames(message = "The next host must apply the initial content and immediately leave") {
+                detached
+            }
+
+            navigation.mountHost()
+            navigation.awaitFrames(message = "The next host must draw the original Home") {
+                (branch?.stackFlow?.value?.singleOrNull() as? TestNode)?.composed == true
+            }
+            assertSame(
+                expected = root,
+                actual = navigation.chain.stackFlow.value.single(),
+            )
+            assertSame(
+                expected = branch,
+                actual = root.subchains.single(),
+            )
+            assertEquals(
+                expected = "home",
+                actual = branch?.stackFlow?.value?.single()?.config,
+            )
+            assertEquals(
+                expected = navigation.chain.storeHierarchy(),
+                actual = repo.snapshot,
+            )
+            assertEquals(
+                expected = 1,
+                actual = applied,
+            )
+            assertEquals(
+                expected = 1,
+                actual = repo.reads,
+            )
+        } finally {
+            navigation.close()
+        }
+    }
+
+    /** A user callback already running on the owner must survive a renderer replacement exactly once. */
+    @Test
+    fun remountDoesNotCancelAnApplicationPauseOrRecreateTheHomeBranch() = runTest {
+        val version = mutableStateOf(value = 0)
+        val repo = RecordingConfigsRepo()
+        val release = CompletableDeferred<Unit>()
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+        ) { chain, factory ->
+            key(version.value) {
+                initNavigation(
+                    rootNodeConfig = "empty",
+                    configsRepo = repo,
+                    nodesFactory = factory,
+                    scope = backgroundScope,
+                    rootChain = chain,
+                ) {
+                    InjectNavigationChain<String> {
+                        InjectNavigationNode(config = "home")
+                    }
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "The initial graph must show Home") {
+                val first = navigation.chain.stackFlow.value.singleOrNull()
+                val child = first?.subchains?.singleOrNull()?.stackFlow?.value?.singleOrNull()
+                (child as? TestNode)?.composed == true
+            }
+            val root = navigation.chain.stackFlow.value.single()
+            val branch = root.subchains.single()
+            val home = branch.stackFlow.value.single() as TestNode
+            val auth = navigation.push(config = "sign-in")
+            navigation.awaitFrames(message = "The sign-in screen must be active") {
+                auth.composed
+            }
+
+            var attempts = 0
+            auth.beforePause = {
+                attempts++
+                release.await()
+            }
+            navigation.chain.drop(node = auth)
+            navigation.awaitFrames(message = "The pause callback must start") {
+                attempts == 1
+            }
+            version.value++
+            navigation.awaitFrames(message = "The replacement host must still see the outgoing node") {
+                auth.compositionCount == 2 && auth.composed
+            }
+            assertTrue(actual = auth.lifetime.isActive)
+            release.complete(value = Unit)
+            navigation.awaitFrames(message = "The same Home must resume after the application releases the pause") {
+                home.composed && home.state == NavigationNodeState.RESUMED && auth.lifetime.isCompleted
+            }
+            assertEquals(
+                expected = 1,
+                actual = attempts,
+            )
+            assertSame(
+                expected = branch,
+                actual = navigation.chain.stackFlow.value.single().subchains.single(),
+            )
+            assertSame(
+                expected = home,
+                actual = branch.stackFlow.value.single(),
+            )
+            assertEquals(
+                expected = navigation.chain.storeHierarchy(),
+                actual = repo.snapshot,
+            )
+        } finally {
+            release.complete(value = Unit)
+            navigation.close()
+        }
+    }
+
+    /** An incoming host draws the same root and finishes its pop animation after the first host leaves. */
+    @Test
+    fun overlappingHostsKeepTheRemainingRootDrawerAlive() = runTest {
+        val hosts = mutableStateOf(value = 0..0)
+        val repo = RecordingConfigsRepo()
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = true,
+        ) { chain, factory ->
+            for (host in hosts.value) {
+                key(host) {
+                    initNavigation(
+                        rootNodeConfig = "first",
+                        configsRepo = repo,
+                        nodesFactory = factory,
+                        scope = backgroundScope,
+                        rootChain = chain,
+                    ) {
+                    }
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "The initial host must draw the fallback root") {
+                (navigation.chain.stackFlow.value.singleOrNull() as? TestNode)?.composed == true
+            }
+            val root = navigation.chain.stackFlow.value.single() as TestNode
+            hosts.value = 0..1
+            navigation.awaitFrames(message = "Both hosts must draw the same root") {
+                root.activeCompositions == 2
+            }
+
+            navigation.chain.pop()
+            navigation.awaitFrames(message = "The pop must start the pause animation") {
+                root.beforePauseWaitJobState.value?.isActive == true
+            }
+            val pause = checkNotNull(root.beforePauseWaitJobState.value)
+            hosts.value = 1..1
+            navigation.awaitFrames(message = "Only the incoming host must remain") {
+                root.activeCompositions == 1
+            }
+            assertEquals(
+                expected = 2,
+                actual = root.compositionCount,
+            )
+            assertTrue(actual = pause.isActive)
+            navigation.awaitFrames(message = "The remaining drawer must finish the pop animation") {
+                root.animationCompleted && !root.composed && root.state == NavigationNodeState.NEW
+            }
+        } finally {
+            navigation.close()
+        }
+    }
+
+    /** Replacing the factory during recomposition must preserve the injected branch without a reload. */
+    @Test
+    fun initNavigationKeepsOneInjectedBranchAcrossFactoryChanges() = runTest {
+        val version = mutableStateOf(value = 0)
+        val repo = object : NavigationConfigsRepo<String> {
+            override fun get(): ConfigHolder<String>? = null
+            override fun save(holder: ConfigHolder<String>) = Unit
+        }
+        var applied = -1
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = false,
+        ) { chain, factory ->
+            val render = version.value
+            val renderFactory = remember(key1 = render) {
+                NavigationNodeFactory<String> { nodeChain, config ->
+                    factory.createNode(
+                        navigationChain = nodeChain,
+                        config = config,
+                    )
+                }
+            }
+            initNavigation(
+                rootNodeConfig = "empty",
+                configsRepo = repo,
+                nodesFactory = renderFactory,
+                scope = backgroundScope,
+                rootChain = chain,
+            ) {
+                InjectNavigationChain<String> {
+                    InjectNavigationNode(config = "child")
+                }
+            }
+            SideEffect {
+                applied = render
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "The injected branch must have a single child") {
+                navigation.chain.stackFlow.value.singleOrNull()?.subchains?.singleOrNull()
+                    ?.stackFlow?.value?.singleOrNull()?.config == "child"
+            }
+            val root = navigation.chain.stackFlow.value.single()
+            val branch = root.subchains.single()
+            val child = branch.stackFlow.value.single()
+
+            repeat(times = 3) {
+                version.value++
+                navigation.awaitFrames(message = "The changed factory must be applied") {
+                    applied == version.value
+                }
+                assertEquals(
+                    expected = 1,
+                    actual = root.subchains.size,
+                )
+                assertSame(
+                    expected = branch,
+                    actual = root.subchains.single(),
+                )
+                assertSame(
+                    expected = child,
+                    actual = branch.stackFlow.value.single(),
+                )
+            }
+        } finally {
+            navigation.close()
+        }
+    }
+
     @Test
     fun pushingNextNodeKeepsPauseAnimationAliveUntilNavigationCompletes() = runTest {
         withNavigation(animateFirstNode = true) {
@@ -497,6 +884,64 @@ class ComposePauseAnimationTests {
             }
             assertEquals(1, first.compositionCount)
             assertEquals(listOf(replacement), chain.stackFlow.value)
+        }
+    }
+
+    /** A replacement can finish after remounting a stack that no longer contains its outgoing node. */
+    @Test
+    fun reversedReplacementReleasesThePauseWhenTheLastDrawerLeaves() = runTest {
+        val version = mutableStateOf(value = 0)
+        val repo = savedRoot(config = "first")
+        var mounted = -1
+        val navigation = NavigationComposition(
+            testScope = this,
+            animateFirstNode = true,
+        ) { chain, factory ->
+            val mount = version.value
+            key(mount) {
+                initNavigation(
+                    defaultStartChain = ConfigHolder.Chain(firstNodeConfig = null),
+                    configsRepo = repo,
+                    nodesFactory = factory,
+                    scope = backgroundScope,
+                    rootChain = chain,
+                )
+                SideEffect {
+                    mounted = mount
+                }
+            }
+        }
+
+        try {
+            navigation.awaitFrames(message = "The restored node must be drawn") {
+                (navigation.chain.stackFlow.value.singleOrNull() as? TestNode)?.composed == true
+            }
+            val first = navigation.chain.stackFlow.value.single() as TestNode
+            val replacement = navigation.chain.reversedReplace(
+                node = first,
+                config = "replacement",
+            )!!.second
+            navigation.awaitFrames(message = "The outgoing node must be waiting for its animation") {
+                first.beforePauseWaitJobState.value?.isActive == true
+            }
+            val pause = checkNotNull(first.beforePauseWaitJobState.value)
+
+            version.value++
+            navigation.awaitFrames(message = "The new host must replace the outgoing drawer") {
+                mounted == 1 && !first.composed
+            }
+            val next = navigation.push(config = "next")
+            navigation.awaitFrames(message = "The queue must process the next push after remounting") {
+                next.state == NavigationNodeState.RESUMED && next.composed
+            }
+            assertTrue(actual = pause.isCompleted)
+            assertFalse(actual = first.animationCompleted)
+            assertEquals(
+                expected = listOf(replacement, next),
+                actual = navigation.chain.stackFlow.value,
+            )
+        } finally {
+            navigation.close()
         }
     }
 

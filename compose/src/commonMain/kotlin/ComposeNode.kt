@@ -37,30 +37,57 @@ abstract class ComposeNode<Config : Base, Base>(
         drawerState.value = null
     }
 
+    /** The drawer count and its current wait change atomically across the UI and navigation threads. */
+    private val drawers = MutableStateFlow<Pair<Int, CompletableJob?>>(value = 0 to null)
+
+    /** Registers a committed composition that can run this node's pause animation. */
+    internal fun attachDrawer() {
+        drawers.update { (count, wait) ->
+            count + 1 to wait
+        }
+    }
+
+    /** Completes only the wait observed when the last drawer left, even if a new host mounts. */
+    internal fun detachDrawer() {
+        val (previousCount, wait) = drawers.getAndUpdate { (count, wait) ->
+            count - 1 to wait
+        }
+        if (previousCount == 1) wait?.complete()
+    }
+
     private val _beforePauseWaitJobState = MutableRedeliverStateFlow<CompletableJob?>(null)
 
     /**
-     * Will contain [CompletableJob] if [useBeforePauseWait] returns true before pausing will be done.
-     *
-     * This state will be useful to animate or do some before-pausing job. After job or animation is done,
-     * call [CompletableJob.complete] on [beforePauseWaitJobState] value
+     * The current pause animation's job. Complete it when the animation finishes.
+     * Removing the last drawer also completes the job and lets navigation continue.
      */
     val beforePauseWaitJobState = _beforePauseWaitJobState.asStateFlow()
 
     /**
-     * In case you wish to do some job before pause, you may return true from this function and listen for
-     * [beforePauseWaitJobState] states. If [beforePauseWaitJobState] is not null - you are in pre-pause state and may
-     * do some job. After job is done, you MUST call [CompletableJob.complete] on [beforePauseWaitJobState] value
+     * Return true to request a pause animation through [beforePauseWaitJobState] while drawn.
      */
     protected open suspend fun useBeforePauseWait(): Boolean = false
 
+    /** Waits for a drawing composition to finish its animation or leave. */
     override suspend fun onBeforePause() {
         super.onBeforePause()
-        if (useBeforePauseWait()) {
-            val completingJob = Job(coroutineContext.job)
-            _beforePauseWaitJobState.value = completingJob
-            runCatching {
+        if (!useBeforePauseWait()) return
+
+        val completingJob = Job(parent = coroutineContext.job)
+        val (drawerCount, _) = drawers.updateAndGet { (count, _) ->
+            count to completingJob
+        }
+        try {
+            if (drawerCount == 0) {
+                completingJob.complete()
+            } else {
+                _beforePauseWaitJobState.value = completingJob
                 completingJob.join()
+            }
+        } finally {
+            _beforePauseWaitJobState.value = null
+            drawers.update { (count, _) ->
+                count to null
             }
         }
     }

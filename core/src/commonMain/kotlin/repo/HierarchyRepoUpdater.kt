@@ -3,14 +3,17 @@ package dev.inmo.navigation.core.repo
 import dev.inmo.kslog.common.TagLogger
 import dev.inmo.kslog.common.d
 import dev.inmo.kslog.common.i
-import dev.inmo.micro_utils.coroutines.*
+import dev.inmo.micro_utils.coroutines.subscribeLoggingDropExceptions
 import dev.inmo.navigation.core.NavigationChain
-import dev.inmo.navigation.core.NavigationNode
 import dev.inmo.navigation.core.configs.NavigationNodeDefaultConfig
 import dev.inmo.navigation.core.extensions.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
 
+/**
+ * Saves [chainToSave] when a storable stack or config changes under [listeningChain].
+ * Cancelling the returned job or [scope] stops saving. Each config subscription also ends
+ * with its node, even when removing an ancestor produces no stack change for that node.
+ */
 fun <T> NavigationConfigsRepo<T>.enableSavingHierarchy(
     listeningChain: NavigationChain<T>,
     scope: CoroutineScope,
@@ -23,8 +26,6 @@ fun <T> NavigationConfigsRepo<T>.enableSavingHierarchy(
         logger.d { "Completed saving of hierarchy on $event" }
     }
 
-    val nodeConfigsChangesJobs = mutableMapOf<NavigationNode<out T, T>, Job>()
-
     return listeningChain.onChangesInSubChains(
         scope = scope
     ) { chain, diff ->
@@ -34,13 +35,20 @@ fun <T> NavigationConfigsRepo<T>.enableSavingHierarchy(
         }
         val eventsForSave = mutableSetOf<String>()
 
-        diff.added.forEach { (_, it) ->
-            if (it.stackStorableInNavigationHierarchy()) {
-                eventsForSave.add("node adding (${it.config})")
-                nodeConfigsChangesJobs[it] = it.configState.subscribeSafelyWithoutExceptions(scope) { _ ->
-                    if (it.stackStorableInNavigationHierarchy()) {
+        val chainScope = CoroutineScope(context = currentCoroutineContext())
+        diff.added.forEach { (_, node) ->
+            if (node.stackStorableInNavigationHierarchy()) {
+                eventsForSave.add("node adding (${node.config})")
+                val subscription = node.configState.subscribeLoggingDropExceptions(scope = chainScope) {
+                    if (node.lifetime.isActive && node.stackStorableInNavigationHierarchy()) {
                         save("config change")
                     }
+                }
+                val lifetimeHandle = node.lifetime.invokeOnCompletion {
+                    subscription.cancel()
+                }
+                subscription.invokeOnCompletion {
+                    lifetimeHandle.dispose()
                 }
             }
         }
@@ -48,7 +56,6 @@ fun <T> NavigationConfigsRepo<T>.enableSavingHierarchy(
         diff.removed.forEach { (_, it) ->
             if ((it.config as? NavigationNodeDefaultConfig) ?.storableInNavigationHierarchy != false) {
                 eventsForSave.add("node removing (${it.config})")
-                nodeConfigsChangesJobs.remove(it) ?.cancel()
             }
         }
 

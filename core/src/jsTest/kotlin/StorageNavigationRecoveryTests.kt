@@ -26,6 +26,7 @@ import kotlin.js.unsafeCast
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -293,6 +294,7 @@ class StorageNavigationRecoveryTests {
             assertTrue(second.isCancelled)
             assertTrue(owner.isActive)
             assertTrue(owner.children.none())
+            assertTrue(actual = node.lifetime.isActive)
 
             val beforeCancelledChange = saves
             node.configState.value = TestConfig.Current("after cancelling")
@@ -305,6 +307,90 @@ class StorageNavigationRecoveryTests {
             root.dispose()
             owner.cancel()
             runCurrent()
+        }
+    }
+
+    /** Exposes whether the current DOM observer is still attached to the node. */
+    private class ObservedNode(
+        chain: NavigationChain<TestConfig>,
+        config: TestConfig,
+    ) : JsNavigationNode<TestConfig, TestConfig>(
+        chain = chain,
+        config = config,
+    ) {
+        /** True between registering the observer and disconnecting it. */
+        val observing: Boolean
+            get() = observer != null
+    }
+
+    /** A library-owned root must release its resumed node and DOM observer when the JS job ends. */
+    @Test
+    fun cancellingNavigationJobDisposesPrivateRootAndObserver() = runTest {
+        val global = js("globalThis")
+        val needsDom = js("typeof document === 'undefined'") as Boolean
+        val originalObserver = global.MutationObserver
+        var activeObservers = 0
+        var observed: ObservedNode? = null
+        val factory = NavigationNodeFactory<TestConfig> { chain, config ->
+            ObservedNode(
+                chain = chain,
+                config = config,
+            ).also {
+                observed = it
+            }
+        }
+
+        try {
+            if (needsDom) {
+                // Node.js has no DOM. In the browser, exercise the native observer.
+                global.document = js("({getElementById: function () { return null; }})")
+                val stub = js("(function () {})")
+                stub.prototype.observe = {
+                    activeObservers++
+                }
+                stub.prototype.disconnect = {
+                    activeObservers--
+                }
+                global.MutationObserver = stub
+            }
+            val job = initNavigation(
+                startChain = holder(id = "home"),
+                configsRepo = NavigationConfigsRepo.InMemory(),
+                scope = backgroundScope,
+                nodesFactory = factory,
+            )
+            runCurrent()
+            val node = assertNotNull(actual = observed)
+            assertEquals(
+                expected = NavigationNodeState.RESUMED,
+                actual = node.state,
+            )
+            assertTrue(actual = node.observing)
+            if (needsDom) {
+                assertEquals(
+                    expected = 1,
+                    actual = activeObservers,
+                )
+            }
+
+            job.cancel()
+            runCurrent()
+            assertTrue(actual = job.isCompleted)
+            assertTrue(actual = node.lifetime.isCompleted)
+            assertFalse(actual = node.observing)
+            if (needsDom) {
+                assertEquals(
+                    expected = 0,
+                    actual = activeObservers,
+                )
+            }
+        } finally {
+            observed?.chain?.dispose()
+            runCurrent()
+            if (needsDom) {
+                global.MutationObserver = originalObserver
+                js("delete globalThis.document")
+            }
         }
     }
 }

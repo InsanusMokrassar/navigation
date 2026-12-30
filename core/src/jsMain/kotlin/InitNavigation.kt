@@ -31,6 +31,10 @@ inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(
     dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
 )
 
+/**
+ * Starts navigation on [rootChain] or creates a root owned by the returned job.
+ * Completing the job disposes only a root created here. A supplied root can be restarted.
+ */
 @OptIn(InternalSerializationApi::class)
 inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(
     startChain: ConfigHolder.Chain<Base>,
@@ -42,11 +46,24 @@ inline fun <reified Base : NavigationNodeDefaultConfig> initNavigation(
     rootChain: NavigationChain<Base>? = null,
     dropRedundantChainsOnRestore: Boolean = false,
     nodesFactory: NavigationNodeFactory<Base>
-): Job = initNavigation(
-    startChain,
-    configsRepo,
-    scope,
-    rootChain ?: NavigationChain<Base>(null, nodesFactory),
-    dropRedundantChainsOnRestore,
-    nodesFactory
-)
+): Job {
+    val root = rootChain ?: NavigationChain(
+        parentNode = null,
+        nodeFactory = nodesFactory,
+    )
+    val job = initNavigation(
+        startChain = startChain,
+        configsRepo = configsRepo,
+        scope = scope,
+        rootChain = root,
+        dropRedundantChainsOnRestore = dropRedundantChainsOnRestore,
+        nodesFactory = nodesFactory,
+    )
+    if (rootChain == null) {
+        job.invokeOnCompletion {
+            root.dispose()
+        }
+    }
+
+    return job
+}

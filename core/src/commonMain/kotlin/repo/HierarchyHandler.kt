@@ -65,12 +65,16 @@ internal fun <Base> ConfigHolder<Base>.prepareHierarchy(
     rootChain: NavigationChain<Base>,
     dropRedundantChainsOnRestore: Boolean,
     push: NavigationChain<Base>.(Base) -> NavigationNode<out Base, Base>?,
-): Boolean = when (this) {
-    is ConfigHolder.Chain -> {
-        firstNodeConfig?.restoreHierarchy(rootChain, dropRedundantChainsOnRestore, push)
-        true
+) {
+    val first = when (this) {
+        is ConfigHolder.Chain -> firstNodeConfig
+        is ConfigHolder.Node -> this
     }
-    is ConfigHolder.Node -> restoreHierarchy(rootChain, dropRedundantChainsOnRestore, push) != null
+    first?.restoreHierarchy(
+        chain = rootChain,
+        dropRedundantChainsOnRestores = dropRedundantChainsOnRestore,
+        push = push,
+    )
 }
 
 fun <Base> NavigationChain<Base>.restoreHierarchy(
